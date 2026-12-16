@@ -115,3 +115,44 @@ pub fn is_admin_renounced(err: &SLAError) -> bool {
 pub fn is_exposure_overflow(err: &SLAError) -> bool {
     matches!(err, SLAError::ExposureOverflow)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SLAError;
+
+    #[test]
+    fn test_error_response_matchers_map_expected_variants() {
+        assert!(is_already_initialized(&SLAError::AlreadyInitialized));
+        assert!(is_not_initialized(&SLAError::NotInitialized));
+        assert!(is_unauthorized(&SLAError::Unauthorized));
+        assert!(is_config_not_found(&SLAError::ConfigNotFound));
+        assert!(is_version_mismatch(&SLAError::VersionMismatch));
+        assert!(is_contract_paused(&SLAError::ContractPaused));
+        assert!(is_no_pending_transfer(&SLAError::NoPendingTransfer));
+        assert!(is_invalid_threshold(&SLAError::InvalidThreshold));
+        assert!(is_invalid_penalty(&SLAError::InvalidPenalty));
+        assert!(is_invalid_reward(&SLAError::InvalidReward));
+        assert!(is_invalid_severity(&SLAError::InvalidSeverity));
+        assert!(is_retention_limit_out_of_range(&SLAError::RetentionLimitOutOfRange));
+        assert!(is_duplicate_outage_input(&SLAError::DuplicateOutageInput));
+        assert!(is_invalid_penalty_amount(&SLAError::InvalidPenaltyAmount));
+        assert!(is_invalid_reward_amount(&SLAError::InvalidRewardAmount));
+        assert!(is_config_frozen(&SLAError::ConfigFrozen));
+        assert!(is_invalid_input(&SLAError::InvalidInput));
+        assert!(is_severity_not_in_set(&SLAError::SeverityNotInSet));
+        assert!(is_outage_recalc_limit(&SLAError::OutageRecalcLimit));
+        assert!(is_proposal_expired(&SLAError::ProposalExpired));
+        assert!(is_admin_renounced(&SLAError::AdminRenounced));
+        assert!(is_exposure_overflow(&SLAError::ExposureOverflow));
+    }
+
+    #[test]
+    fn test_error_response_matchers_reject_wrong_variant() {
+        let err = SLAError::Unauthorized;
+        assert!(!is_not_initialized(&err));
+        assert!(!is_contract_paused(&err));
+        assert!(!is_invalid_input(&err));
+        assert!(is_unauthorized(&err));
+    }
+}
