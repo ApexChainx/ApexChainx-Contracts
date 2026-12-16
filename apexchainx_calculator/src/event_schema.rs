@@ -389,30 +389,290 @@ pub fn event_version(name: Symbol) -> Symbol {
     panic!("unknown event name")
 }
 
+/// Returns the global event ABI symbol for version negotiation.
+pub fn current_event_version() -> Symbol {
+    EVENT_VERSION
+}
+
 #[cfg(test)]
-mod schema_snapshot_tests {
+mod tests {
+    // #496 – allows the emit-site audit below to read crate source. This crate
+    // is `#![no_std]`, so `std` must be linked explicitly (as in orphan_lint).
+    extern crate std;
+
     use super::*;
-    use soroban_sdk::Env;
+    use alloc::format;
+    use std::string::String;
+    use std::vec::Vec;
 
     #[test]
-    fn test_event_abi_constants_match_expected_snapshot() {
-        let env = Env::default();
-        assert_eq!(EVENT_VERSION, Symbol::new(&env, "v2"));
-        assert_eq!(EVENT_ABI_GENERATION, 2);
-        assert_eq!(EVENT_ABI_TO_SCHEMA_VERSION, &[1, 2]);
-        assert_eq!(EVENT_ABI_TO_STORAGE_VERSION, &[1, 5]);
+    fn test_event_version_is_stable() {
+        assert_eq!(current_event_version(), symbol_short!("v2"));
     }
 
     #[test]
-    fn test_event_name_constants_are_stable() {
-        let env = Env::default();
-        assert_eq!(EVENT_SLA_CALC, Symbol::new(&env, "sla_calc"));
-        assert_eq!(EVENT_SETTLE_INTENT, Symbol::new(&env, "set_int"));
-        assert_eq!(EVENT_CONFIG_UPD, Symbol::new(&env, "cfg_upd"));
-        assert_eq!(EVENT_PAUSED, Symbol::new(&env, "paused"));
-        assert_eq!(EVENT_UNPAUSED, Symbol::new(&env, "unpause"));
-        assert_eq!(EVENT_ADMIN_PROP, Symbol::new(&env, "adm_prop"));
-        assert_eq!(EVENT_OP_PROP, Symbol::new(&env, "op_prop"));
+    fn test_event_abi_generation_tracks_version_symbol() {
+        // The generation table must have an entry for the current generation.
+        assert!(
+            EVENT_ABI_GENERATION >= 1 && EVENT_ABI_GENERATION as usize <= EVENT_ABI_TO_SCHEMA_VERSION.len(),
+            "EVENT_ABI_GENERATION {} out of range for the policy table",
+            EVENT_ABI_GENERATION
+        );
+        // Generation 1 is always "v1".
+        assert_eq!(EVENT_ABI_GENERATION, 2);
+        assert_eq!(current_event_version(), symbol_short!("v2"));
+    }
+
+    #[test]
+    fn per_name_versions_are_independent_and_cobumped() {
+        assert_eq!(event_version(EVENT_SETTLE_INTENT), symbol_short!("v2"));
+        assert_eq!(event_version(EVENT_PAUSED), symbol_short!("v1"));
+        for (name, symbol, version, generation) in EVENT_SCHEMAS {
+            assert!(*version >= 1 && *generation <= EVENT_ABI_GENERATION);
+            assert!(*generation >= *version, "{} version escaped ABI co-bump", name);
+            assert_eq!(*symbol, Symbol::new(&soroban_sdk::Env::default(), name));
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "unknown event name")]
+    fn unknown_names_do_not_inherit_a_version() {
+        event_version(symbol_short!("unknown"));
+    }
+
+    #[test]
+    fn test_event_names_are_distinct() {
+        let names = [
+            EVENT_SLA_CALC,
+            EVENT_SETTLE_INTENT,
+            EVENT_CONFIG_UPD,
+            EVENT_CONFIG_REM,
+            EVENT_SEV_ADD,
+            EVENT_SEV_UPD,
+            EVENT_PAUSED,
+            EVENT_UNPAUSED,
+            EVENT_OP_SET,
+            EVENT_PRUNED,
+            EVENT_PRUNED_AGE,
+            EVENT_ADMIN_PROP,
+            EVENT_ADMIN_ACC,
+            EVENT_ADMIN_CAN,
+            EVENT_ADMIN_REN,
+            EVENT_ADMIN_SUP,
+            EVENT_ADMIN_XP,
+            EVENT_OP_PROP,
+            EVENT_OP_ACC,
+            EVENT_OP_CAN,
+            EVENT_OP_SUP,
+            EVENT_OP_XP,
+            EVENT_CONFIG_FREEZE,
+            EVENT_CONFIG_UNFREEZE,
+            EVENT_STATS_SAT,
+            EVENT_DUP_INPUT,
+            EVENT_MIGRATE_DONE,
+            crate::EVENT_RET_LIM,
+        ];
+
+        for i in 0..names.len() {
+            for j in (i + 1)..names.len() {
+                assert_ne!(
+                    names[i], names[j],
+                    "event name collision: {:?} == {:?}",
+                    names[i], names[j]
+                );
+            }
+        }
+    }
+
+    /// The emit-site catalog: every event name the contract publishes, paired
+    /// with the `EVENT_*` constant that names it in code. This is the single
+    /// source of truth the bidirectional audits below enforce: every catalogued
+    /// event must have a real publish site (forward), and every publish site
+    /// must be catalogued (reverse) so an uncatalogued event cannot escape
+    /// schema review (#496, #575).
+    ///
+    /// `sev_add`/`sev_upd` are emitted by `set_custom_severity` (the same
+    /// function, branch selected by the create-vs-reconfigure lifecycle) via a
+    /// bound `event_name` variable, so they are listed with the constant that
+    /// carries each branch. `cfg_rem`, the removal counterpart, is listed too —
+    /// the three must stay symmetric so the custom-severity lifecycle is fully
+    /// audited.
+    const EMIT_SITE_CATALOG: &[(&str, &str)] = &[
+        ("sla_calc", "EVENT_SLA_CALC"),
+        ("set_int", "EVENT_SETTLE_INTENT"),
+        ("cfg_upd", "EVENT_CONFIG_UPD"),
+        ("sev_add", "EVENT_SEV_ADD"),
+        ("sev_upd", "EVENT_SEV_UPD"),
+        ("cfg_rem", "EVENT_CONFIG_REM"),
+        ("paused", "EVENT_PAUSED"),
+        ("unpause", "EVENT_UNPAUSED"),
+        ("op_set", "EVENT_OP_SET"),
+        ("pruned", "EVENT_PRUNED"),
+        ("pruned_a", "EVENT_PRUNED_AGE"),
+        ("adm_prop", "EVENT_ADMIN_PROP"),
+        ("adm_acc", "EVENT_ADMIN_ACC"),
+        ("adm_can", "EVENT_ADMIN_CAN"),
+        ("adm_ren", "EVENT_ADMIN_REN"),
+        ("adm_sup", "EVENT_ADMIN_SUP"),
+        ("adm_xp", "EVENT_ADMIN_XP"),
+        ("op_prop", "EVENT_OP_PROP"),
+        ("op_acc", "EVENT_OP_ACC"),
+        ("op_can", "EVENT_OP_CAN"),
+        ("op_sup", "EVENT_OP_SUP"),
+        ("op_xp", "EVENT_OP_XP"),
+        ("cfg_frz", "EVENT_CONFIG_FREEZE"),
+        ("cfg_unfrz", "EVENT_CONFIG_UNFREEZE"),
+        ("stats_sat", "EVENT_STATS_SAT"),
+        ("dup_input", "EVENT_DUP_INPUT"),
+        ("mig_done", "EVENT_MIGRATE_DONE"),
+        ("ret_lim", "EVENT_RET_LIM"),
+    ];
+
+    /// All crate sources, excluding this schema catalog and the `api_stability`
+    /// guardrail: both are *declaration* sites, not emit sites.
+    fn crate_sources() -> Vec<String> {
+        let src_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut sources: Vec<String> = Vec::new();
+        for entry in std::fs::read_dir(&src_dir).expect("src/ readable for emit-site audit") {
+            let entry = entry.expect("read_dir entry");
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            if fname == "event_schema.rs" || fname == "api_stability.rs" || !fname.ends_with(".rs") {
+                continue;
+            }
+            sources.push(std::fs::read_to_string(src_dir.join(&fname)).expect("cannot read source file"));
+        }
+        sources
+    }
+
+    /// A publish call can span several lines, and the emitting constant often
+    /// sits on the line *before* `.publish(...)` — e.g. `set_custom_severity`
+    /// binds `let event_name = if is_update { EVENT_SEV_UPD } else { EVENT_SEV_ADD }`
+    /// immediately above its single publish call. Each publish site is
+    /// therefore audited over a window spanning ±300 bytes. (#575)
+    fn publish_windows<'a>(text: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        text.match_indices("publish").map(move |(idx, _)| {
+            let mut start = idx.saturating_sub(300);
+            while !text.is_char_boundary(start) {
+                start -= 1;
+            }
+            let mut end = (idx + 300).min(text.len());
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            &text[start..end]
+        })
+    }
+
+    /// Yields every `EVENT_*` identifier declared with `const` in `text`.
+    /// Used by the reverse audit so prose placeholders (e.g. the `EVENT_NAME`
+    /// in `event.rs`'s doc comment) are not mistaken for emit-site references.
+    fn declared_event_idents(text: &str) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for (idx, _) in text.match_indices("const") {
+            let prev_is_word = text
+                .as_bytes()
+                .get(idx.wrapping_sub(1))
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+            if prev_is_word {
+                continue; // "constant", "const_" etc., not a `const` declaration
+            }
+            let trimmed = text[idx + "const".len()..].trim_start();
+            if let Some(rest) = trimmed.strip_prefix("EVENT_") {
+                let name_len = rest
+                    .char_indices()
+                    .take_while(|(_, c)| c.is_ascii_alphanumeric() || *c == '_')
+                    .last()
+                    .map_or(0, |(i, c)| i + c.len_utf8());
+                names.push(format!("EVENT_{}", &rest[..name_len]));
+            }
+        }
+        names
+    }
+
+    /// Yields every `EVENT_*` constant identifier token in `text`.
+    fn event_tokens(text: &str) -> impl Iterator<Item = &str> + '_ {
+        text.match_indices("EVENT_").map(move |(idx, _)| {
+            let rest = &text[idx..];
+            let name_len = rest
+                .char_indices()
+                .take_while(|(_, c)| c.is_ascii_alphanumeric() || *c == '_')
+                .last()
+                .map_or(0, |(i, c)| i + c.len_utf8());
+            &text[idx..idx + name_len]
+        })
+    }
+
+    /// #496 – The compiler can only see an event constant is unused; the
+    /// divergence that matters is *declared but never emitted*. Every event
+    /// name constant in the catalog below must be referenced inside a `publish`
+    /// call somewhere in the crate's `src/` (excluding this catalog and the
+    /// `api_stability` guardrail). Adding an event constant to the schema
+    /// without wiring it to an emit site fails this test.
+    #[test]
+    fn test_every_declared_event_has_an_emit_site() {
+        use std::string::String;
+        use std::vec::Vec;
+
+        let sources = crate_sources();
+        let mut failures: Vec<String> = Vec::new();
+        for (event_name, ident) in EMIT_SITE_CATALOG {
+            let emitted = sources
+                .iter()
+                .any(|text: &String| publish_windows(text).any(|window| window.contains(ident)));
+            if !emitted {
+                failures.push(alloc::format!(
+                    "event `{}` (constant `{}`) is declared in the schema catalog but never \
+                     emitted from a publish site in src/ — wire it up or remove it (#496)",
+                    event_name,
+                    ident
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// #575 – The reverse direction of the emit-site audit: every publish site
+    /// must reference a constant that is in the catalog. `sev_add`/`sev_upd`
+    /// were previously emitted but absent from the catalog, so their payload
+    /// shapes, topic arities, and version bumps escaped schema review — and the
+    /// lifecycle looked asymmetric next to the audited `cfg_rem`. A publish
+    /// site that reaches an `EVENT_*` constant missing from
+    /// [`EMIT_SITE_CATALOG`] fails this test.
+    ///
+    /// `EVENT_VERSION` is global ABI metadata, not an event name, and
+    /// is deliberately excluded; prose tokens that are not declared `const`s
+    /// are ignored.
+    #[test]
+    fn test_every_publish_site_is_in_the_catalog() {
+        use std::collections::HashSet;
+        use std::string::String;
+        use std::vec::Vec;
+
+        let catalog_idents: HashSet<&str> = EMIT_SITE_CATALOG.iter().map(|(_, ident)| *ident).collect();
+        let mut declared: HashSet<String> = HashSet::new();
+        for source in crate_sources() {
+            declared.extend(declared_event_idents(&source));
+        }
+
+        let mut failures: Vec<String> = Vec::new();
+        for source in crate_sources() {
+            for window in publish_windows(&source) {
+                for ident in event_tokens(window) {
+                    if ident == "EVENT_VERSION" || !declared.contains(ident) {
+                        continue;
+                    }
+                    if !catalog_idents.contains(ident) {
+                        failures.push(alloc::format!(
+                            "publish site references `{}`, which is not in the emit-site \
+                             catalog — add it (with its payload schema) so it cannot escape \
+                             schema review (#575)",
+                            ident
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[test]

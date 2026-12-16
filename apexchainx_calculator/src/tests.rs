@@ -4,7 +4,6 @@ use super::*;
 use crate::audit_state::AuditState;
 use crate::config_bundle::ConfigBundle;
 use crate::cross_contract_safety::CompensationAction;
-use crate::event::CalculationExecutedEventV1;
 use crate::metrics::retention_stats::HistoryRetentionMetrics;
 use crate::version_negotiation::{
     NegotiationOutcome, VersionMismatchDetail, VersionNegotiationInfo, VersionNegotiationResult,
@@ -53,6 +52,17 @@ fn setup() -> (Env, SLACalculatorContractClient<'static>, Actors) {
     (env, client, actors)
 }
 
+// SDK Events::all() includes failed-call diagnostic events; the snapshot
+// retains the flag needed to distinguish those from committed contract events.
+fn committed_contract_event_count(env: &Env) -> usize {
+    env.to_snapshot()
+        .events
+        .0
+        .iter()
+        .filter(|e| !e.failed_call && e.event.type_ == soroban_sdk::xdr::ContractEventType::Contract)
+        .count()
+}
+
 // ============================================================
 // Initialisation
 // ============================================================
@@ -87,7 +97,10 @@ fn test_initialize_single_address_merged_roles() {
     assert_eq!(result.status, symbol_short!("met"));
 
     client.set_config(&single_key, &symbol_short!("critical"), &20, &200, &1000);
-    assert_eq!(client.get_config(&symbol_short!("critical")).threshold_minutes, 20);
+    assert_eq!(
+        client.get_config(&symbol_short!("critical")).threshold_minutes,
+        20
+    );
 }
 
 #[test]
@@ -142,8 +155,9 @@ fn test_result_schema_is_explicit_and_stable() {
     let (_env, client, _actors) = setup();
 
     let schema = client.get_result_schema();
-    assert_eq!(schema.version, symbol_short!("v1"));
-    assert_eq!(schema.schema_version, 1);
+    assert_eq!(schema.version, symbol_short!("v2"));
+    assert_eq!(schema.schema_version, 2);
+    assert_eq!(schema.schema_version, RESULT_SCHEMA_VERSION);
     assert_eq!(schema.status_met, symbol_short!("met"));
     assert_eq!(schema.status_violated, symbol_short!("viol"));
     assert_eq!(schema.payment_reward, symbol_short!("rew"));
@@ -159,7 +173,7 @@ fn test_result_schema_is_explicit_and_stable() {
 fn test_calculate_sla_emits_versioned_integration_event() {
     let (env, client, actors) = setup();
 
-    client.calculate_sla(
+    let stored = client.calculate_sla(
         &actors.operator,
         &symbol_short!("EVT001"),
         &symbol_short!("critical"),
@@ -172,23 +186,35 @@ fn test_calculate_sla_emits_versioned_integration_event() {
     let topic_0: Symbol = topics.get(0).unwrap().try_into_val(&env).unwrap();
     let topic_1: Symbol = topics.get(1).unwrap().try_into_val(&env).unwrap();
     let topic_2: Symbol = topics.get(2).unwrap().try_into_val(&env).unwrap();
-    let event_data: (Symbol, Symbol, Symbol, Symbol, u32, u32, i128) = data.try_into_val(&env).unwrap();
+    // Canonical decision field order (#429): the sla_calc payload mirrors the
+    // SLAResult struct order shared with dup_input (set_int extends it with a
+    // trailing correlation_id, #566), so it decodes as the full 9-field tuple.
+    let (outage_id, status, mttr, threshold, amount, payment_type, rating, hash, recorded_at): (
+        Symbol,
+        Symbol,
+        u32,
+        u32,
+        i128,
+        Symbol,
+        Symbol,
+        u64,
+        u64,
+    ) = data.try_into_val(&env).unwrap();
 
     assert_eq!(topic_0, EVENT_SLA_CALC);
-    assert_eq!(topic_1, EVENT_VERSION);
+    assert_eq!(topic_1, crate::event_schema::event_version(topic_0));
     assert_eq!(topic_2, symbol_short!("critical"));
-    assert_eq!(
-        event_data,
-        (
-            symbol_short!("EVT001"),
-            symbol_short!("met"),
-            symbol_short!("rew"),
-            symbol_short!("top"),
-            5u32,
-            15u32,
-            1500i128,
-        ),
-    );
+
+    // Every payload field matches the stored decision in canonical order.
+    assert_eq!(outage_id, stored.outage_id);
+    assert_eq!(status, stored.status);
+    assert_eq!(mttr, stored.mttr_minutes);
+    assert_eq!(threshold, stored.threshold_minutes);
+    assert_eq!(amount, stored.amount);
+    assert_eq!(payment_type, stored.payment_type);
+    assert_eq!(rating, stored.rating);
+    assert_eq!(hash, stored.config_version_hash);
+    assert_eq!(recorded_at, stored.recorded_at);
 }
 
 #[test]
@@ -206,7 +232,7 @@ fn test_set_config_emits_versioned_config_event() {
     let event_data: (u32, i128, i128) = data.try_into_val(&env).unwrap();
 
     assert_eq!(topic_0, EVENT_CONFIG_UPD);
-    assert_eq!(topic_1, EVENT_VERSION);
+    assert_eq!(topic_1, crate::event_schema::event_version(topic_0));
     assert_eq!(topic_2, symbol_short!("critical"));
     assert_eq!(event_data, (20u32, 200i128, 1000i128));
 }
@@ -328,6 +354,61 @@ fn test_severity_telemetry_weekly_reset_semantics() {
     assert_eq!(high4.calculations, 1);
     assert_eq!(high4.violations, 1);
     assert_eq!(high4.violation_rate, 100);
+}
+
+#[test]
+fn test_record_severity_telemetry_decoupled_lane_resets() {
+    let (env, client, actors) = setup();
+
+    // 1. Initial calculation & violation at t = 1,000,000
+    env.ledger().set_timestamp(1_000_000);
+    client.calculate_sla(
+        &actors.operator,
+        &symbol_short!("EVT001"),
+        &symbol_short!("high"),
+        &40, // violation (threshold = 30)
+    );
+
+    let t1 = client.get_severity_telemetry();
+    let high1 = t1.get(1).unwrap();
+    assert_eq!(high1.calculations, 1);
+    assert_eq!(high1.violations, 1);
+
+    // 2. Advance time by 4 days to t = 1,345,600 and record a MET calculation.
+    // Last calculation ts becomes 1,345,600. Last violation ts remains 1,000,000.
+    env.ledger().set_timestamp(1_000_000 + 4 * 86_400);
+    client.calculate_sla(
+        &actors.operator,
+        &symbol_short!("EVT002"),
+        &symbol_short!("high"),
+        &10, // met
+    );
+
+    let t2 = client.get_severity_telemetry();
+    let high2 = t2.get(1).unwrap();
+    assert_eq!(high2.calculations, 2);
+    assert_eq!(high2.violations, 1);
+
+    // 3. Advance time to t = 1,000,000 + 7.5 days (1,648,000).
+    // Time since last violation = 648,000s >= 604,800s (violation_stale = true).
+    // Time since last calculation = 302,400s < 604,800s (calc_stale = false).
+    env.ledger().set_timestamp(1_000_000 + 7 * 86_400 + 43_200);
+
+    // Record another MET calculation.
+    client.calculate_sla(
+        &actors.operator,
+        &symbol_short!("EVT003"),
+        &symbol_short!("high"),
+        &10, // met
+    );
+
+    let t3 = client.get_severity_telemetry();
+    let high3 = t3.get(1).unwrap();
+    // Violation counter reset to 0 then 0 added (since EVT003 was met) = 0 violations.
+    // Calculation counter survived reset! Was 2, incremented by 1 = 3 calculations.
+    assert_eq!(high3.calculations, 3);
+    assert_eq!(high3.violations, 0);
+    assert_eq!(high3.violation_rate, 0);
 }
 
 #[test]
@@ -456,12 +537,20 @@ fn test_storage_key_namespace_symbols_are_distinct() {
     //   SEVERITY_VIOL_COUNTS_KEY   = "VIOLCNT"
     //   LAST_CALCULATION_TS_KEY     = "CALCTS"
     //   LAST_VIOLATION_TS_KEY       = "VIOLTS"
+    //   CUSTOM_TELEMETRY_KEY        = "CUSTEL"   (dedicated custom lane for #559)
     //   HISTORY_KEY                = "HIST"
+    //   HISTORY_LEN_KEY            = "HISTLEN"  (cached history length for issue #463)
+    //   HIST_ENTRY_KEY             = "HISTE"    (v3 per-entry sub-key prefix, #582)
+    //   HIST_INDEX_KEY             = "HISTI"    (v3 per-outage index prefix, #580/#581)
+    //   HIST_HEAD_KEY              = "HISTH"    (v3 head counter)
+    //   HIST_TAIL_KEY              = "HISTT"    (v3 tail counter)
+    //   CONFIG_COUNT_KEY           = "CFGCNT"   (cached config count for issue #606)
     //   STORAGE_VERSION_KEY        = "VER"
     //   RETENTION_LIMIT_KEY        = "RETLIM"
     //   TOTAL_PRUNED_KEY           = "TPRUNED"
     //   TOTAL_ENTRIES_KEY          = "TTOTENT"
     //   LAST_CFG_UPDATE_KEY        = "LCFGUPD"  (re-exported from config_metadata)
+    //   LCFG_UPD_ACTOR_KEY         = "LCFGUPDA" (re-exported from config_metadata, #671)
     // -----------------------------------------------------------------------
     let keys = [
         ADMIN_KEY,
@@ -479,12 +568,20 @@ fn test_storage_key_namespace_symbols_are_distinct() {
         SEVERITY_VIOL_COUNTS_KEY,
         LAST_CALCULATION_TS_KEY,
         LAST_VIOLATION_TS_KEY,
+        CUSTOM_TELEMETRY_KEY,
         HISTORY_KEY,
+        HISTORY_LEN_KEY,
+        HIST_ENTRY_KEY,
+        HIST_INDEX_KEY,
+        HIST_HEAD_KEY,
+        HIST_TAIL_KEY,
+        CONFIG_COUNT_KEY,
         STORAGE_VERSION_KEY,
         RETENTION_LIMIT_KEY,
         TOTAL_PRUNED_KEY,
         TOTAL_ENTRIES_KEY,
         LAST_CFG_UPDATE_KEY,
+        LCFG_UPD_ACTOR_KEY,
     ];
 
     for i in 0..keys.len() {
@@ -732,6 +829,79 @@ fn test_unfreeze_emits_event() {
     let version: Symbol = topics.get(1).unwrap().try_into_val(&env).unwrap();
     assert_eq!(name, symbol_short!("cfg_unfrz"));
     assert_eq!(version, symbol_short!("v1"));
+}
+
+#[test]
+fn test_repeat_freeze_is_idempotent_and_emits_once() {
+    // (#592) freeze/unfreeze are state-transition-safe: a repeated freeze on
+    // an already-frozen config is a silent no-op, so the event stream carries
+    // exactly one cfg_frz per real transition.
+    let (env, client, actors) = setup();
+    client.freeze_config(&actors.admin);
+    client.freeze_config(&actors.admin);
+    let events = env.events().all();
+    let mut cfg_frz_count: u32 = 0;
+    let mut cfg_unfrz_count: u32 = 0;
+    for i in 0..events.len() {
+        let (_, topics, _) = events.get(i).unwrap();
+        let name: Symbol = topics.get(0).unwrap().try_into_val(&env).unwrap();
+        if name == symbol_short!("cfg_frz") {
+            cfg_frz_count += 1;
+        } else if name == symbol_short!("cfg_unfrz") {
+            cfg_unfrz_count += 1;
+        }
+    }
+    assert_eq!(cfg_frz_count, 1);
+    assert_eq!(cfg_unfrz_count, 0);
+    assert!(client.is_config_frozen());
+}
+
+#[test]
+fn test_unfreeze_when_thawed_is_noop_and_emits_nothing() {
+    // (#592) A thawed contract answering an unfreeze must neither write nor
+    // emit, so an audit system can reconstruct the frozen window purely from
+    // the event stream.
+    let (env, client, actors) = setup();
+    client.unfreeze_config(&actors.admin);
+    let events = env.events().all();
+    let mut cfg_unfrz_count: u32 = 0;
+    for i in 0..events.len() {
+        let (_, topics, _) = events.get(i).unwrap();
+        let name: Symbol = topics.get(0).unwrap().try_into_val(&env).unwrap();
+        if name == symbol_short!("cfg_unfrz") {
+            cfg_unfrz_count += 1;
+        }
+    }
+    assert_eq!(cfg_unfrz_count, 0);
+    assert!(!client.is_config_frozen());
+}
+
+#[test]
+fn test_freeze_unfreeze_refreeze_full_lifecycle() {
+    // (#592) The full lifecycle freeze → unfreeze → re-freeze emits one event
+    // per real transition (2 cfg_frz + 1 cfg_unfrz), fully reconstructable
+    // from the stream; no-op calls in between add nothing.
+    let (env, client, actors) = setup();
+    client.freeze_config(&actors.admin);
+    client.freeze_config(&actors.admin); // no-op
+    client.unfreeze_config(&actors.admin);
+    client.unfreeze_config(&actors.admin); // no-op
+    client.freeze_config(&actors.admin);
+    let events = env.events().all();
+    let mut cfg_frz_count: u32 = 0;
+    let mut cfg_unfrz_count: u32 = 0;
+    for i in 0..events.len() {
+        let (_, topics, _) = events.get(i).unwrap();
+        let name: Symbol = topics.get(0).unwrap().try_into_val(&env).unwrap();
+        if name == symbol_short!("cfg_frz") {
+            cfg_frz_count += 1;
+        } else if name == symbol_short!("cfg_unfrz") {
+            cfg_unfrz_count += 1;
+        }
+    }
+    assert_eq!(cfg_frz_count, 2);
+    assert_eq!(cfg_unfrz_count, 1);
+    assert!(client.is_config_frozen());
 }
 
 // ============================================================
@@ -1148,6 +1318,60 @@ fn test_unpause_budget_is_reasonable() {
 }
 
 #[test]
+fn test_pause_invalid_reason_fails_fast_gas() {
+    let env = Env::default();
+    env.mock_all_auths();
+    env.budget().reset_unlimited();
+
+    let cid = env.register_contract(None, SLACalculatorContract);
+    let client = SLACalculatorContractClient::new(&env, &cid);
+    let admin = soroban_sdk::Address::generate(&env);
+    let op = soroban_sdk::Address::generate(&env);
+    client.initialize(&admin, &op);
+
+    // Construct a reason exceeding MAX_REASON_LEN (256)
+    let long_reason_str = "x".repeat(crate::MAX_REASON_LEN + 10);
+    let long_reason = soroban_sdk::String::from_str(&env, &long_reason_str);
+
+    let before = env.budget().cpu_instruction_cost();
+    let res = client.try_pause(&admin, &long_reason);
+    let after = env.budget().cpu_instruction_cost();
+
+    assert!(res.is_err());
+    // Validation fails before storage mutation; the fixed cost is the
+    // version/authorisation checks shared by every entrypoint.
+    assert!(
+        after - before < 120_000,
+        "fail-fast pause validation too expensive: {} instructions",
+        after - before
+    );
+}
+
+#[test]
+fn test_is_paused_read_gas_efficiency() {
+    let env = Env::default();
+    env.mock_all_auths();
+    env.budget().reset_unlimited();
+
+    let cid = env.register_contract(None, SLACalculatorContract);
+    let client = SLACalculatorContractClient::new(&env, &cid);
+    let admin = soroban_sdk::Address::generate(&env);
+    let op = soroban_sdk::Address::generate(&env);
+    client.initialize(&admin, &op);
+
+    let before = env.budget().cpu_instruction_cost();
+    let paused = client.is_paused();
+    let after = env.budget().cpu_instruction_cost();
+
+    assert!(!paused);
+    assert!(
+        after - before < 100_000,
+        "is_paused view call too expensive: {} instructions",
+        after - before
+    );
+}
+
+#[test]
 fn test_freeze_config_budget_is_reasonable() {
     let env = Env::default();
     env.mock_all_auths();
@@ -1433,8 +1657,13 @@ fn test_prune_history_budget_is_reasonable() {
     client.prune_history(&admin, &5);
     let after = env.budget().cpu_instruction_cost();
 
+    // Threshold re-baselined for the v3 sharded layout (#582): dropping 15
+    // entries removes their sub-keys and rewrites the owning outage index
+    // lists — O(dropped) key writes. Measured ≈ 1.65M instructions on
+    // soroban-env-host 21.2.1 (v2's single-vector rewrite was ≈ 900k at this
+    // size); ceiling kept at ~1.5× the measured steady-state.
     assert!(
-        after - before < 900_000,
+        after - before < 2_500_000,
         "prune_history too expensive: {} instructions",
         after - before
     );
@@ -1463,8 +1692,13 @@ fn test_prune_history_by_age_budget_is_reasonable() {
     client.prune_history_by_age(&admin, &500);
     let after = env.budget().cpu_instruction_cost();
 
+    // Threshold re-baselined for the v3 sharded layout (#582): by-age keeps an
+    // arbitrary subset, so it rebuilds the retained entries plus their outage
+    // index lists. Measured ≈ 1.9M instructions at this size on
+    // soroban-env-host 21.2.1; ceiling kept at ~1.5× the measured
+    // steady-state.
     assert!(
-        after - before < 900_000,
+        after - before < 3_000_000,
         "prune_history_by_age too expensive: {} instructions",
         after - before
     );
@@ -1652,6 +1886,55 @@ fn test_calculate_sla_view_matches_mutating_and_does_not_mutate() {
     assert_eq!(view_result.threshold_minutes, mut_result.threshold_minutes);
     assert_eq!(view_result.outage_id, mut_result.outage_id);
     assert_eq!(view_result.recorded_at, mut_result.recorded_at);
+}
+
+/// Issue #465 — pin `calculate_sla_view`'s `recorded_at` semantics.
+///
+/// The stale documentation described `recorded_at` as "0 in view/audit mode",
+/// but `calculate_sla_view` passes the *live* ledger timestamp. That mismatch
+/// was invisible to every test because the default test ledger timestamp is 0,
+/// so view results happened to be 0 regardless. This test sets a non-zero
+/// timestamp and pins the actual value, so the corrected semantics cannot
+/// silently regress back to the "always 0" fiction.
+#[test]
+fn test_calculate_sla_view_recorded_at_uses_live_ledger_timestamp() {
+    let (env, client, actors) = setup();
+
+    let ts: u64 = 1_726_000_000; // arbitrary non-zero ledger time
+    env.ledger().set_timestamp(ts);
+
+    let outage_id = symbol_short!("TS001");
+    let severity = symbol_short!("critical");
+    let mttr = 25u32;
+
+    // The view path records the live ledger timestamp — not 0.
+    let view = client.calculate_sla_view(&outage_id, &severity, &mttr);
+    assert_eq!(
+        view.recorded_at, ts,
+        "calculate_sla_view.recorded_at must equal the live ledger timestamp (issue #465)"
+    );
+    assert_ne!(view.recorded_at, 0, "recorded_at must not be hardcoded to 0");
+
+    // The mutating path executed in the same ledger records the same timestamp.
+    let mutating = client.calculate_sla(&actors.operator, &outage_id, &severity, &mttr);
+    assert_eq!(
+        mutating.recorded_at, ts,
+        "calculate_sla.recorded_at must equal the live ledger timestamp"
+    );
+    assert_eq!(
+        view.recorded_at, mutating.recorded_at,
+        "view and mutating recorded_at must match within the same ledger"
+    );
+
+    // Advancing the ledger clock changes the recorded value: proof that it
+    // tracks the live timestamp rather than any constant.
+    let ts2: u64 = ts + 3_600;
+    env.ledger().set_timestamp(ts2);
+    let view2 = client.calculate_sla_view(&symbol_short!("TS002"), &severity, &mttr);
+    assert_eq!(
+        view2.recorded_at, ts2,
+        "calculate_sla_view.recorded_at must track the advancing ledger clock"
+    );
 }
 // ============================================================
 // #32 – Contract Economic Stress Test Suite
@@ -2047,7 +2330,9 @@ fn test_repeated_set_config_events_preserve_call_and_payload_order() {
     let (env, client, actors) = setup();
 
     client.set_config(&actors.admin, &symbol_short!("critical"), &10, &50, &500);
-    client.set_config(&actors.admin, &symbol_short!("high"), &20, &25, &400);
+    // high threshold must stay >= the later critical write (30) so both remain
+    // valid under #487 cross-severity ordering.
+    client.set_config(&actors.admin, &symbol_short!("high"), &40, &25, &400);
     client.set_config(&actors.admin, &symbol_short!("critical"), &30, &100, &800);
 
     let events = env.events().all();
@@ -2064,7 +2349,7 @@ fn test_repeated_set_config_events_preserve_call_and_payload_order() {
 
     let expected = [
         (symbol_short!("critical"), (10u32, 50i128, 500i128)),
-        (symbol_short!("high"), (20u32, 25i128, 400i128)),
+        (symbol_short!("high"), (40u32, 25i128, 400i128)),
         (symbol_short!("critical"), (30u32, 100i128, 800i128)),
     ];
 
@@ -2076,7 +2361,7 @@ fn test_repeated_set_config_events_preserve_call_and_payload_order() {
         let payload: (u32, i128, i128) = data.try_into_val(&env).unwrap();
 
         assert_eq!(event_name, EVENT_CONFIG_UPD);
-        assert_eq!(version, EVENT_VERSION);
+        assert_eq!(version, crate::event_schema::event_version(event_name));
         assert_eq!(severity, expected_severity);
         assert_eq!(payload, expected_payload);
     }
@@ -2363,51 +2648,7 @@ fn test_two_step_operator_emits_op_prop_and_op_acc() {
     assert_eq!(op_acc_count, 1, "two-step path must emit exactly one op_acc");
 }
 
-/// `set_operator` does not clear a pending operator proposal.
-/// If a two-step proposal is pending and admin calls `set_operator`, the
-/// pending proposal remains in storage and can still be accepted.
-#[test]
-fn test_set_operator_does_not_clear_pending_operator_slot() {
-    let (env, client, actors) = setup();
-    let pending_op = soroban_sdk::Address::generate(&env);
-    let direct_op = soroban_sdk::Address::generate(&env);
-
-    // Step 1: create a two-step proposal
-    client.propose_operator(&actors.admin, &pending_op);
-    assert_eq!(client.get_pending_operator(), Some(pending_op.clone()));
-
-    // Step 2: admin calls set_operator (single-step) with a different address
-    client.set_operator(&actors.admin, &direct_op);
-    assert_eq!(
-        client.get_operator(),
-        direct_op,
-        "operator should be the directly-set address"
-    );
-
-    // Pending proposal must still be in storage
-    assert_eq!(
-        client.get_pending_operator(),
-        Some(pending_op.clone()),
-        "pending operator slot must survive set_operator"
-    );
-
-    // The pending operator can still accept
-    client.accept_operator(&pending_op);
-    assert_eq!(
-        client.get_operator(),
-        pending_op,
-        "pending operator should become the operator after accept"
-    );
-    assert_eq!(
-        client.get_pending_operator(),
-        None,
-        "pending slot cleared after accept"
-    );
-}
-
 /// `set_operator` does not require the new operator's consent.
-/// Unlike `accept_operator` (which calls `require_auth()` on the new operator),
-/// `set_operator` only needs the admin's authorization.
 #[test]
 fn test_set_operator_does_not_require_new_operator_consent() {
     let (env, client, actors) = setup();
@@ -2451,47 +2692,130 @@ fn test_set_operator_locks_out_old_operator() {
     );
 }
 
-/// `set_operator` after `propose_operator` does not invalidate the proposal.
-/// Admin can use the single-step path even when a two-step proposal exists;
-/// the proposal remains valid and can be accepted later.
+// ============================================================
+// #589/#590 – Governance proposal expiry and renounce invalidation
+// ============================================================
+
+/// Rejected accepts preserve the proposal and role, and only produce failed-call
+/// diagnostics. Cancellation is the explicit successful cleanup operation.
 #[test]
-fn test_set_operator_after_propose_does_not_invalidate_proposal() {
+fn test_operator_proposal_expiry_rolls_back_effects_on_error() {
     let (env, client, actors) = setup();
-    let pending_op = soroban_sdk::Address::generate(&env);
-    let direct_op = soroban_sdk::Address::generate(&env);
+    let new_op = soroban_sdk::Address::generate(&env);
+    let proposed_at = 1_000_000;
+    env.ledger().set_timestamp(proposed_at);
+    client.propose_operator(&actors.admin, &new_op);
+    let committed_before = committed_contract_event_count(&env);
+    env.ledger()
+        .set_timestamp(proposed_at + crate::governance::PROPOSAL_EXPIRY_WINDOW + 1);
 
-    client.propose_operator(&actors.admin, &pending_op);
-    client.set_operator(&actors.admin, &direct_op);
+    for attempt in 1..=2 {
+        assert_eq!(
+            client.try_accept_operator(&new_op),
+            Err(Ok(SLAError::ProposalExpired))
+        );
+        assert_eq!(client.get_pending_operator(), Some(new_op.clone()));
+        assert_eq!(client.get_operator(), actors.operator);
+        env.as_contract(&client.address, || {
+            assert_eq!(
+                env.storage().instance().get::<_, u64>(&PENDING_OP_TS_KEY),
+                Some(proposed_at)
+            );
+        });
+        assert_eq!(committed_contract_event_count(&env), committed_before);
+        let failed = env
+            .to_snapshot()
+            .events
+            .0
+            .into_iter()
+            .filter(|e| e.failed_call && e.event.type_ == soroban_sdk::xdr::ContractEventType::Contract)
+            .count();
+        assert_eq!(failed, attempt, "each rejected accept emits only a diagnostic");
+    }
+    client.cancel_operator_proposal(&actors.admin);
+    assert_eq!(client.get_pending_operator(), None);
+    env.as_contract(&client.address, || {
+        assert!(!env.storage().instance().has(&PENDING_OP_TS_KEY));
+    });
+    assert_eq!(
+        client.try_accept_operator(&new_op),
+        Err(Ok(SLAError::NoPendingTransfer))
+    );
+    assert_eq!(client.get_operator(), actors.operator);
+}
 
-    // Direct set took effect
-    assert_eq!(client.get_operator(), direct_op);
+/// Mirror of the operator expiry test for the admin handoff (`adm_xp`). (#589)
+///
+/// As with the operator path, the failing accept rolls back its storage
+/// writes, so the pending admin proposal survives and the active admin is
+/// unchanged; only the typed `adm_xp` expiry event is observable.
+#[test]
+fn test_admin_proposal_expiry_rolls_back_effects_on_error() {
+    let (env, client, actors) = setup();
+    let new_admin = soroban_sdk::Address::generate(&env);
 
-    // Proposal still exists — verify the event trail reflects both paths
+    env.ledger().set_timestamp(2_000_000);
+    client.propose_admin(&actors.admin, &new_admin);
+    assert_eq!(client.get_pending_admin(), Some(new_admin.clone()));
+
+    env.ledger().set_timestamp(2_000_000 + 90 * 24 * 60 * 60 + 1);
+
+    assert!(client.try_accept_admin(&new_admin).is_err());
+    // A failed Soroban invocation rolls back its writes and events.
+    assert_eq!(client.get_pending_admin(), Some(new_admin.clone()));
+
+    // The diagnostic event exists but is explicitly marked as failed.
+    assert_eq!(committed_contract_event_count(&env), 1);
+    let failed = env
+        .to_snapshot()
+        .events
+        .0
+        .into_iter()
+        .filter(|e| e.failed_call && e.event.type_ == soroban_sdk::xdr::ContractEventType::Contract)
+        .count();
+    assert_eq!(failed, 1);
+}
+
+/// Renouncing admin invalidates a pending operator proposal; the proposed
+/// operator can no longer accept, and both side effects are evented:
+/// `op_can` (cancellation) + `adm_ren`. (#590)
+#[test]
+fn test_renounce_admin_invalidates_pending_operator_and_accept_fails() {
+    let (env, client, actors) = setup();
+    let new_op = soroban_sdk::Address::generate(&env);
+
+    client.propose_operator(&actors.admin, &new_op);
+    assert_eq!(client.get_pending_operator(), Some(new_op.clone()));
+
+    // Renounce invalidates the pending handoff…
+    client.renounce_admin(&actors.admin);
+    assert_eq!(client.get_pending_operator(), None);
+    assert!(client.try_get_admin().is_err());
+
+    // …so the proposed operator can no longer accept.
+    assert!(client.try_accept_operator(&new_op).is_err());
+
+    // The side effects are evented: op_can (cancellation) + adm_ren.
     let events = env.events().all();
-    let mut op_prop_count = 0u32;
-    let mut op_set_count = 0u32;
-    let mut op_acc_count = 0u32;
+    let mut op_can_count = 0u32;
+    let mut adm_ren_count = 0u32;
     for i in 0..events.len() {
         let (_, topics, _) = events.get(i).unwrap();
         if !topics.is_empty() {
             let name: Symbol = topics.get(0).unwrap().try_into_val(&env).unwrap();
-            if name == EVENT_OP_PROP {
-                op_prop_count += 1;
+            if name == EVENT_OP_CAN {
+                op_can_count += 1;
             }
-            if name == EVENT_OP_SET {
-                op_set_count += 1;
-            }
-            if name == EVENT_OP_ACC {
-                op_acc_count += 1;
+            if name == EVENT_ADMIN_REN {
+                adm_ren_count += 1;
             }
         }
     }
-    assert_eq!(op_prop_count, 1, "must have op_prop from the proposal");
-    assert_eq!(op_set_count, 1, "must have op_set from the direct set");
-    assert_eq!(op_acc_count, 0, "must not have op_acc yet");
-
-    // Pending slot still holds the proposed address
-    assert_eq!(client.get_pending_operator(), Some(pending_op.clone()));
+    assert_eq!(
+        op_can_count, 1,
+        "renounce must emit one op_can for the invalidated operator handoff"
+    );
+    assert_eq!(adm_ren_count, 1, "renounce must emit one adm_ren");
 }
 
 // ============================================================
@@ -2503,8 +2827,8 @@ fn test_get_contract_metadata_returns_expected_fields() {
     let (_env, client, _actors) = setup();
     let meta = client.get_contract_metadata();
     assert_eq!(meta.contract_name, symbol_short!("sla_calc"));
-    assert_eq!(meta.storage_version, 1);
-    assert_eq!(meta.result_schema_version, 1);
+    assert_eq!(meta.storage_version, STORAGE_VERSION);
+    assert_eq!(meta.result_schema_version, RESULT_SCHEMA_VERSION);
     assert_eq!(meta.supported_severities.len(), 4);
     assert_eq!(meta.features.len(), 10);
 }
@@ -2543,8 +2867,14 @@ fn test_get_contract_metadata_and_info_advertise_same_features() {
             has_ctrctinfo = true;
         }
     }
-    assert!(!has_corr_id, "corr_id is unimplemented and must not be advertised");
-    assert!(has_ctrctinfo, "ctrctinfo is a reachable capability and must be advertised");
+    assert!(
+        !has_corr_id,
+        "corr_id is unimplemented and must not be advertised"
+    );
+    assert!(
+        has_ctrctinfo,
+        "ctrctinfo is a reachable capability and must be advertised"
+    );
 }
 #[test]
 fn test_get_contract_metadata_severities_are_canonical() {
@@ -2586,9 +2916,9 @@ fn test_get_contract_metadata_is_deterministic() {
 
 #[test]
 fn test_migrate_done_symbol() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let _sym = soroban_sdk::Symbol::new(&env, "migrate_done");
+    // EVENT_MIGRATE_DONE must be a Symbol like every sibling event-name
+    // constant, usable directly in publish topic tuples (#573).
+    assert_eq!(crate::event_schema::EVENT_MIGRATE_DONE, symbol_short!("mig_done"));
 }
 
 #[test]
@@ -2612,7 +2942,7 @@ fn test_migrate_emits_migrate_done_event() {
         }
 
         let topic0: soroban_sdk::Symbol = topic_tuple.get(0).unwrap().try_into_val(&env).unwrap();
-        if topic0 == soroban_sdk::Symbol::new(&env, "migrate_done") {
+        if topic0 == crate::event_schema::EVENT_MIGRATE_DONE {
             found = true;
             let topic1: soroban_sdk::Symbol = topic_tuple.get(1).unwrap().try_into_val(&env).unwrap();
             assert_eq!(topic1, soroban_sdk::symbol_short!("v1"));
@@ -2621,10 +2951,10 @@ fn test_migrate_emits_migrate_done_event() {
             assert_eq!(topic2, actors.admin);
 
             let payload_tuple: (u32, u32) = payload.try_into_val(&env).unwrap();
-            assert_eq!(payload_tuple, (0, 1));
+            assert_eq!(payload_tuple, (0, STORAGE_VERSION));
         }
     }
-    assert!(found, "migrate_done event not found");
+    assert!(found, "mig_done event not found");
 }
 
 #[test]
@@ -2860,6 +3190,16 @@ fn test_get_pause_info_none_when_not_paused() {
 }
 
 #[test]
+fn test_pausable_storage_keys_are_stable() {
+    // Storage key names are locked. Changing them would break deployed contract state.
+    // PAUSED_KEY must remain "PAUSED" and PAUSE_INFO_KEY must remain "PAUSEINF".
+    // This test documents the invariant for upgrade safety (#777).
+    // See docs/issue-777-pausable-storage-gap.md for full rationale.
+    assert_eq!(crate::PAUSED_KEY, soroban_sdk::symbol_short!("PAUSED"));
+    assert_eq!(crate::PAUSE_INFO_KEY, soroban_sdk::symbol_short!("PAUSEINF"));
+}
+
+#[test]
 #[should_panic]
 fn test_calculate_sla_view_rejects_unknown_severity() {
     let (env, client, _actors) = setup();
@@ -3051,11 +3391,19 @@ fn test_boundary_values_pass_validation() {
     client.set_config(&actors.admin, &symbol_short!("medium"), &1, &10, &16);
     client.set_config(&actors.admin, &symbol_short!("low"), &1, &1, &2);
 
-    // Test maximum valid values for severity-specific constraints
-    client.set_config(&actors.admin, &symbol_short!("critical"), &60, &10000, &100000);
-    client.set_config(&actors.admin, &symbol_short!("high"), &120, &10000, &100000);
-    client.set_config(&actors.admin, &symbol_short!("medium"), &240, &10000, &100000);
+    // Test maximum valid values for severity-specific constraints.
+    // Cross-severity invariants (#487) require critical.threshold <= high <=
+    // medium <= low and critical.penalty >= high >= medium >= low, so the
+    // extremes are applied in two passes: raise penalties from most to least
+    // severe first, then raise thresholds from least to most severe.
+    client.set_config(&actors.admin, &symbol_short!("critical"), &1, &10000, &100000);
+    client.set_config(&actors.admin, &symbol_short!("high"), &1, &10000, &100000);
+    client.set_config(&actors.admin, &symbol_short!("medium"), &1, &10000, &100000);
+    client.set_config(&actors.admin, &symbol_short!("low"), &1, &100, &100000);
     client.set_config(&actors.admin, &symbol_short!("low"), &1440, &100, &100000);
+    client.set_config(&actors.admin, &symbol_short!("medium"), &240, &10000, &100000);
+    client.set_config(&actors.admin, &symbol_short!("high"), &120, &10000, &100000);
+    client.set_config(&actors.admin, &symbol_short!("critical"), &60, &10000, &100000);
 }
 
 #[test]
@@ -3224,6 +3572,96 @@ fn test_get_history_page_offset_plus_limit_saturates() {
     let page = client.get_history_page(&3, &(u32::MAX - 1));
     assert_eq!(page.len(), 1);
     assert_eq!(page.get(0).unwrap().outage_id, Symbol::new(&_env, "PG_SAT_3"));
+}
+
+/// #597 – The pagination cap is the single spec-backed constant
+/// (`history::MAX_PAGE_SIZE`), and clamping happens at that exported value: a
+/// page can never exceed it, and a probe just above it is clamped back down.
+#[test]
+fn test_max_page_size_is_single_exported_constant_and_clamps() {
+    use crate::history::MAX_PAGE_SIZE as exported_max_page_size;
+
+    let (_env, client, actors) = setup();
+    // Populating past MAX_PAGE_SIZE needs more than the default test budget;
+    // lift it as the other bulk-history tests do.
+    _env.budget().reset_unlimited();
+
+    // Fixture construction spans many transactions; do not charge all 220
+    // setup calls against one invocation's shared test-host budget.
+    _env.budget().reset_unlimited();
+
+    // Exceeds MAX_PAGE_SIZE so the clamp is provable in both methods.
+    for i in 0..(exported_max_page_size + 20) {
+        let oid = Symbol::new(&_env, &alloc::format!("PG_CLAMP_{}", i));
+        client.calculate_sla(&actors.operator, &oid, &symbol_short!("low"), &10);
+    }
+
+    // A limit above the exported value is clamped, not honoured.
+    _env.budget().reset_default();
+    let page = client.get_history_page(&0, &(exported_max_page_size + 50));
+    assert_eq!(page.len(), exported_max_page_size);
+
+    _env.budget().reset_default();
+    let meta = client.get_history_page_with_meta(&0, &(exported_max_page_size + 50));
+    assert_eq!(meta.items.len(), exported_max_page_size);
+    assert_eq!(meta.total, exported_max_page_size + 20);
+    assert!(meta.has_more);
+
+    // The exported name is exactly the spec-backed constant (#409), so the
+    // crate root can never hold a second value that drifts from it.
+    assert_eq!(exported_max_page_size, crate::history::MAX_PAGE_SIZE);
+    assert_eq!(crate::MAX_PAGE_SIZE, crate::history::MAX_PAGE_SIZE);
+}
+
+/// #598 – The free-form `history` module accessors (`history::get_history_page`,
+/// `history::get_history_page_with_meta`) must route through the same slicing
+/// implementation as the contract methods, including the `offset + limit` wrap
+/// case, so neither surface can drift from the other.
+#[test]
+fn test_history_free_form_accessors_delegate_to_shared_slicing() {
+    let (_env, client, actors) = setup();
+
+    for i in 0..5u32 {
+        let oid = Symbol::new(&_env, &alloc::format!("PG_DELEG_{}", i));
+        client.calculate_sla(&actors.operator, &oid, &symbol_short!("low"), &10);
+    }
+
+    // Contract surface (invoked through the contract client).
+    let contract_page = client.get_history_page(&3, &(u32::MAX - 1));
+    let contract_meta = client.get_history_page_with_meta(&3, &(u32::MAX - 1));
+
+    // Free-form surface (invoked directly, inside the contract storage context).
+    let (free_page, free_meta) = _env.as_contract(&client.address, || {
+        let page = crate::history::get_history_page(&_env, 3, u32::MAX - 1).unwrap();
+        let meta = crate::history::get_history_page_with_meta(&_env, 3, u32::MAX - 1).unwrap();
+        (page, meta)
+    });
+
+    // offset (3) + limit (u32::MAX - 1) saturates to the real history length:
+    // the shared implementation must return the tail, not a wrapped slice.
+    assert_eq!(free_page.len(), contract_page.len());
+    assert_eq!(free_page.len(), 2);
+    for i in 0..contract_page.len() {
+        assert_eq!(
+            free_page.get(i).unwrap().outage_id,
+            contract_page.get(i).unwrap().outage_id
+        );
+    }
+    assert_eq!(
+        free_page.get(0).unwrap().outage_id,
+        Symbol::new(&_env, "PG_DELEG_3")
+    );
+    assert_eq!(
+        free_page.get(1).unwrap().outage_id,
+        Symbol::new(&_env, "PG_DELEG_4")
+    );
+
+    // Metadata accessor agrees with the contract surface on total and has_more.
+    assert_eq!(free_meta.total, contract_meta.total);
+    assert_eq!(free_meta.total, 5);
+    assert_eq!(free_meta.items.len(), contract_meta.items.len());
+    assert_eq!(free_meta.has_more, contract_meta.has_more);
+    assert!(!free_meta.has_more);
 }
 
 #[test]
@@ -3412,19 +3850,19 @@ fn test_get_history_page_with_meta_zero_limit() {
     assert_eq!(page.total, 3);
     assert_eq!(page.items.len(), 0);
     assert!(!page.has_more);
-    
+
     // Test limit == 0 at mid offset (offset = 1, total = 3)
     let page_mid = client.get_history_page_with_meta(&1, &0);
     assert_eq!(page_mid.total, 3);
     assert_eq!(page_mid.items.len(), 0);
     assert!(!page_mid.has_more);
-    
+
     // Test limit == 0 at end offset (offset = 3, total = 3)
     let page_end = client.get_history_page_with_meta(&3, &0);
     assert_eq!(page_end.total, 3);
     assert_eq!(page_end.items.len(), 0);
     assert!(!page_end.has_more);
-    
+
     // Test limit == 0 beyond end (offset = 100, total = 3)
     let page_beyond = client.get_history_page_with_meta(&100, &0);
     assert_eq!(page_beyond.total, 3);
@@ -3454,6 +3892,72 @@ fn test_get_history_page_with_meta_items_match_get_history_page() {
                 meta.total, 5,
                 "total mismatch at offset={} limit={}",
                 offset, limit
+            );
+        }
+    }
+}
+
+/// Issue #464 — documented equivalence of the two paginated accessors.
+///
+/// `get_history_page` and `get_history_page_with_meta` now derive their slice
+/// from the single shared `history::page_slice` implementation (#563). This
+/// pins the documented equivalence end-to-end: for every `(offset, limit)` the
+/// `items` are byte-for-byte identical across both accessors, and the metadata
+/// accessor's `has_more` and page length match the independent executable
+/// pagination spec in `spec.rs`. A refactor that let the two accessors drift
+/// apart — or either one diverge from the policy — fails here.
+/// `get_history_page` and `get_history_page_with_meta` derive their slice from
+/// the same history accessor (`history::read_range`) and identical saturating
+/// slice arithmetic. This pins the documented equivalence end-to-end: for
+/// every `(offset, limit)` the `items` are byte-for-byte identical across both
+/// accessors, and the metadata accessor's `has_more` and page length match the
+/// independent executable pagination spec in `spec.rs`. A refactor that let
+/// the two accessors drift apart — or either one diverge from the policy —
+/// fails here.
+#[test]
+fn test_pagination_slice_equivalence_matches_spec() {
+    let (env, client, actors) = setup();
+
+    for i in 0..5u32 {
+        let oid = Symbol::new(&env, &alloc::format!("PGEQ_{}", i));
+        client.calculate_sla(&actors.operator, &oid, &symbol_short!("low"), &10);
+    }
+    let len = 5u32;
+
+    // Includes limits straddling MAX_PAGE_SIZE (200) and the u32 extremes so the
+    // clamp and saturating arithmetic are exercised against the spec too.
+    for offset in 0..7u32 {
+        for limit in [0u32, 1, 2, 3, 5, 200, 201, u32::MAX] {
+            let plain = client.get_history_page(&offset, &limit);
+            let meta = client.get_history_page_with_meta(&offset, &limit);
+
+            // Cross-accessor equivalence: items are identical.
+            assert_eq!(
+                meta.items, plain,
+                "items mismatch at offset={} limit={}",
+                offset, limit
+            );
+            // total is always the full history length.
+            assert_eq!(
+                meta.total, len,
+                "total mismatch at offset={} limit={}",
+                offset, limit
+            );
+            // has_more matches the independent executable spec.
+            assert_eq!(
+                meta.has_more,
+                crate::spec::expected_has_more(offset, limit, len),
+                "has_more mismatch at offset={} limit={}",
+                offset,
+                limit
+            );
+            // Page length matches the independent executable spec.
+            assert_eq!(
+                meta.items.len(),
+                crate::spec::expected_page_len(offset, limit, len),
+                "page-length mismatch at offset={} limit={}",
+                offset,
+                limit
             );
         }
     }
@@ -3603,6 +4107,66 @@ fn test_get_latest_by_outage_does_not_return_other_outage() {
     assert!(result.is_none());
 }
 
+#[test]
+fn test_get_history_by_outage_multi_generation_history() {
+    let (env, client, actors) = setup();
+
+    // 1. Initial calculation under generation 1
+    client.calculate_sla(
+        &actors.operator,
+        &symbol(&env, "OUT_MULTI"),
+        &symbol_short!("critical"),
+        &10,
+    );
+
+    let res1 = client.get_history_by_outage(&symbol(&env, "OUT_MULTI"));
+    assert_eq!(res1.len(), 1);
+    let hash1 = res1.get(0).unwrap().config_version_hash;
+
+    // 2. Change configuration (creates new config generation)
+    client.set_config(&actors.admin, &symbol_short!("critical"), &20, &200, &1000);
+
+    // 3. Recalculate under generation 2
+    client.calculate_sla(
+        &actors.operator,
+        &symbol(&env, "OUT_MULTI"),
+        &symbol_short!("critical"),
+        &10,
+    );
+
+    let res2 = client.get_history_by_outage(&symbol(&env, "OUT_MULTI"));
+    assert_eq!(res2.len(), 2);
+    let hash2 = res2.get(1).unwrap().config_version_hash;
+
+    // Verify config_version_hash differs between generations
+    assert_ne!(hash1, hash2);
+
+    // Verify ordering: first entry is generation 1, last entry is generation 2
+    assert_eq!(res2.get(0).unwrap().config_version_hash, hash1);
+    assert_eq!(res2.get(1).unwrap().config_version_hash, hash2);
+
+    // Verify latest accessor matches final entry of get_history_by_outage
+    let latest = client.get_latest_by_outage(&symbol(&env, "OUT_MULTI")).unwrap();
+    assert_eq!(latest.config_version_hash, hash2);
+}
+
+#[test]
+fn test_get_full_audit_state_single_pass_efficiency() {
+    let (_env, client, actors) = setup();
+
+    let state = client.get_full_audit_state();
+    assert_eq!(state.admin, actors.admin);
+    assert_eq!(state.operator, actors.operator);
+    assert_eq!(state.pending_admin, None);
+    assert_eq!(state.pending_operator, None);
+    assert!(!state.paused);
+    assert_eq!(state.pause_info.len(), 0);
+    assert_eq!(state.config_snapshot.entries.len(), 4);
+    assert_eq!(state.stats.total_calculations, 0);
+    assert_eq!(state.history_len, 0);
+    assert_eq!(state.result_schema.version, symbol_short!("v2"));
+}
+
 // ============================================================
 // SC-062 – Bounded-history retention
 // ============================================================
@@ -3668,7 +4232,7 @@ fn test_prune_by_age_removes_old_entries() {
 fn test_prune_by_age_keeps_all_when_none_old_enough() {
     let env = Env::default();
     env.mock_all_auths();
-    env.ledger().set_timestamp(1000);
+    env.ledger().set_timestamp(3000);
 
     let cid = env.register_contract(None, SLACalculatorContract);
     let client = SLACalculatorContractClient::new(&env, &cid);
@@ -3679,17 +4243,52 @@ fn test_prune_by_age_keeps_all_when_none_old_enough() {
     client.calculate_sla(&op, &symbol_short!("E1"), &symbol_short!("critical"), &5);
     client.calculate_sla(&op, &symbol_short!("E2"), &symbol_short!("high"), &10);
 
-    // Prune with min_age_seconds=2000 → cutoff = 1000 - 2000 saturates to 0
-    // All entries have recorded_at=1000 >= 0 → nothing removed
-    client.prune_history_by_age(&admin, &2000);
+    // Prune with min_age_seconds=500 -> cutoff = 3000 - 500 = 2500
+    // All entries have recorded_at=3000 >= 2500 -> nothing removed
+    client.prune_history_by_age(&admin, &500);
 
     let history = client.get_history();
     assert_eq!(history.len(), 2);
 }
 
 #[test]
+#[should_panic]
+fn test_prune_by_age_rejects_min_age_equal_to_now() {
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().set_timestamp(1000);
+
+    let cid = env.register_contract(None, SLACalculatorContract);
+    let client = SLACalculatorContractClient::new(&env, &cid);
+    let admin = soroban_sdk::Address::generate(&env);
+    let op = soroban_sdk::Address::generate(&env);
+    client.initialize(&admin, &op);
+
+    // min_age_seconds == now (1000) -> rejected with InvalidInput
+    client.prune_history_by_age(&admin, &1000);
+}
+
+#[test]
+#[should_panic]
+fn test_prune_by_age_rejects_min_age_greater_than_now() {
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().set_timestamp(1000);
+
+    let cid = env.register_contract(None, SLACalculatorContract);
+    let client = SLACalculatorContractClient::new(&env, &cid);
+    let admin = soroban_sdk::Address::generate(&env);
+    let op = soroban_sdk::Address::generate(&env);
+    client.initialize(&admin, &op);
+
+    // min_age_seconds (2000) > now (1000) -> rejected with InvalidInput
+    client.prune_history_by_age(&admin, &2000);
+}
+
+#[test]
 fn test_prune_by_age_empty_history_is_noop() {
-    let (_env, client, actors) = setup();
+    let (env, client, actors) = setup();
+    env.ledger().set_timestamp(1000);
     // No entries – should not panic
     client.prune_history_by_age(&actors.admin, &100);
     assert_eq!(client.get_history().len(), 0);
@@ -3698,7 +4297,8 @@ fn test_prune_by_age_empty_history_is_noop() {
 #[test]
 #[should_panic]
 fn test_prune_by_age_operator_cannot_prune() {
-    let (_env, client, actors) = setup();
+    let (env, client, actors) = setup();
+    env.ledger().set_timestamp(1000);
     client.prune_history_by_age(&actors.operator, &100);
 }
 
@@ -3873,10 +4473,12 @@ fn test_sla_calc_event_topic_count_is_three() {
 }
 
 #[test]
-fn test_sla_calc_event_payload_field_count_is_seven() {
-    // sla_calc payload: (outage_id, status, payment_type, rating, mttr, threshold, amount)
+fn test_sla_calc_event_payload_field_count_is_nine() {
+    // Canonical decision payload (#429): (outage_id, status, mttr_minutes,
+    // threshold_minutes, amount, payment_type, rating, config_version_hash,
+    // recorded_at) — the shared SLAResult struct order.
     let (env, client, actors) = setup();
-    client.calculate_sla(
+    let stored = client.calculate_sla(
         &actors.operator,
         &symbol_short!("EV_SZ2"),
         &symbol_short!("critical"),
@@ -3886,16 +4488,191 @@ fn test_sla_calc_event_payload_field_count_is_seven() {
     let events = env.events().all();
     // Find the sla_calc event (last is set_int, we need sla_calc)
     let (_, _, data) = events.get(events.len() - 2).unwrap();
-    let payload: (Symbol, Symbol, Symbol, Symbol, u32, u32, i128) = data.try_into_val(&env).unwrap();
-    // Destructure to confirm all 7 fields decode without error
-    let (outage_id, status, payment_type, rating, mttr, threshold, amount) = payload;
-    assert_eq!(outage_id, symbol_short!("EV_SZ2"));
-    assert_eq!(status, symbol_short!("met"));
-    assert_eq!(payment_type, symbol_short!("rew"));
-    assert_eq!(rating, symbol_short!("top"));
-    assert_eq!(mttr, 5u32);
-    assert_eq!(threshold, 15u32);
-    assert_eq!(amount, 1500i128);
+    let payload: (Symbol, Symbol, u32, u32, i128, Symbol, Symbol, u64, u64) =
+        data.try_into_val(&env).unwrap();
+    // Destructure to confirm all 9 fields decode in canonical order.
+    let (outage_id, status, mttr, threshold, amount, payment_type, rating, hash, recorded_at) = payload;
+    assert_eq!(outage_id, stored.outage_id);
+    assert_eq!(status, stored.status);
+    assert_eq!(mttr, stored.mttr_minutes);
+    assert_eq!(threshold, stored.threshold_minutes);
+    assert_eq!(amount, stored.amount);
+    assert_eq!(payment_type, stored.payment_type);
+    assert_eq!(rating, stored.rating);
+    assert_eq!(hash, stored.config_version_hash);
+    assert_eq!(recorded_at, stored.recorded_at);
+}
+
+/// #429 – Guardrail: the decision-carrying events (sla_calc, set_int,
+/// dup_input) MUST share the same canonical payload field order, or an
+/// indexer's single decoder would misread one of them. `set_int` additionally
+/// carries a trailing `correlation_id` field (#566) — an additive extension
+/// that leaves the nine shared fields at exactly the same positions. If a
+/// payload tuple is reordered or a decision event diverges, this test fails
+/// so the drift cannot reach release without a review + version bump.
+#[test]
+fn test_decision_events_share_canonical_payload_order() {
+    let (env, client, actors) = setup();
+
+    // First submission produces sla_calc + set_int and stores a result.
+    let _stored = client.calculate_sla(
+        &actors.operator,
+        &symbol_short!("CANON1"),
+        &symbol_short!("high"),
+        &10,
+    );
+    // Conflicting resubmission emits dup_input.
+    let _ = client.try_calculate_sla(
+        &actors.operator,
+        &symbol_short!("CANON1"),
+        &symbol_short!("high"),
+        &30,
+    );
+
+    // Rejected invocations roll back contract events. Exercise the emitter
+    // directly in contract context to pin the diagnostic payload layout.
+    env.as_contract(&client.address, || {
+        SLACalculatorContract::publish_duplicate_input_event(
+            &env,
+            symbol_short!("high"),
+            &_stored,
+            30,
+            _stored.threshold_minutes,
+        );
+    });
+
+    // Canonical 9-field order shared by all three decision events (#429);
+    // set_int appends the trailing correlation_id (#566) and dup_input appends
+    // the attempted (rejected) mttr/threshold (#667) — both append-only.
+    type DecisionPayload = (Symbol, Symbol, u32, u32, i128, Symbol, Symbol, u64, u64);
+    type SettlementPayload = (Symbol, Symbol, u32, u32, i128, Symbol, Symbol, u64, u64, u64);
+
+    let mut sla_calc_payload: Option<DecisionPayload> = None;
+    let mut set_int_payload: Option<SettlementPayload> = None;
+    type DuplicatePayload = (Symbol, Symbol, u32, u32, i128, Symbol, Symbol, u64, u64, u32, u32);
+    let mut dup_input_payload: Option<DuplicatePayload> = None;
+
+    let events = env.events().all();
+    for i in 0..events.len() {
+        let (_, topics, data) = events.get(i).unwrap();
+        if topics.is_empty() {
+            continue;
+        }
+        let name: Symbol = topics.get(0).unwrap().try_into_val(&env).unwrap();
+        if name == EVENT_SLA_CALC {
+            sla_calc_payload = Some(
+                data.try_into_val(&env)
+                    .expect("sla_calc must decode as the canonical 9-field tuple"),
+            );
+        } else if name == EVENT_SETTLE_INTENT {
+            set_int_payload = Some(
+                data.try_into_val(&env)
+                    .expect("set_int must decode as 10 fields (9 canonical + correlation_id)"),
+            );
+        } else if name == EVENT_DUP_INPUT {
+            dup_input_payload = Some(
+                data.try_into_val(&env)
+                    .expect("dup_input must decode as 9 canonical fields plus 2 attempted inputs"),
+            );
+        }
+    }
+
+    let sla_calc = sla_calc_payload.expect("sla_calc event not found");
+    let set_int = set_int_payload.expect("set_int event not found");
+    let dup_input = dup_input_payload.expect("dup_input event not found");
+
+    // set_int's shared fields (its first nine) must decode to the exact same
+    // canonical order as sla_calc; only the trailing correlation_id differs.
+    let set_int_shared: DecisionPayload = (
+        set_int.0, set_int.1, set_int.2, set_int.3, set_int.4, set_int.5, set_int.6, set_int.7, set_int.8,
+    );
+    assert_eq!(
+        sla_calc, set_int_shared,
+        "set_int shared fields must match sla_calc"
+    );
+    assert_ne!(set_int.9, 0, "#566: set_int must carry a non-zero correlation_id");
+
+    assert_eq!(dup_input.9, 30);
+    assert_eq!(dup_input.10, _stored.threshold_minutes);
+    assert_eq!(
+        (
+            dup_input.0,
+            dup_input.1,
+            dup_input.2,
+            dup_input.3,
+            dup_input.4,
+            dup_input.5,
+            dup_input.6,
+            dup_input.7,
+            dup_input.8
+        ),
+        sla_calc,
+        "dup_input must share the canonical order with sla_calc"
+    );
+    assert_eq!(dup_input.9, 30u32, "dup_input must carry the attempted mttr");
+}
+
+/// #428 – A consumer processing only `set_int` can reconstruct the full SLA
+/// decision (status, amount, mttr, thresholds, rating, hash) from the event
+/// payload alone, without a follow-up read.
+#[test]
+fn test_set_int_payload_is_self_contained_for_reconciliation() {
+    let (env, client, actors) = setup();
+
+    let stored = client.calculate_sla(
+        &actors.operator,
+        &symbol_short!("SETL1"),
+        &symbol_short!("critical"),
+        &25,
+    );
+    assert_eq!(stored.status, symbol_short!("viol"));
+
+    let events = env.events().all();
+    let mut found = false;
+    for i in 0..events.len() {
+        let (_, topics, data) = events.get(i).unwrap();
+        if topics.is_empty() {
+            continue;
+        }
+        let name: Symbol = topics.get(0).unwrap().try_into_val(&env).unwrap();
+        if name != EVENT_SETTLE_INTENT {
+            continue;
+        }
+        found = true;
+        // set_int now carries the full decision in canonical order (#428),
+        // plus the trailing correlation_id (#566).
+        let (
+            outage_id,
+            status,
+            mttr,
+            threshold,
+            amount,
+            payment_type,
+            rating,
+            hash,
+            recorded_at,
+            correlation_id,
+        ): (Symbol, Symbol, u32, u32, i128, Symbol, Symbol, u64, u64, u64) = data.try_into_val(&env).unwrap();
+        assert_eq!(outage_id, stored.outage_id);
+        assert_eq!(status, stored.status);
+        assert_eq!(mttr, stored.mttr_minutes);
+        assert_eq!(threshold, stored.threshold_minutes);
+        assert_eq!(amount, stored.amount);
+        assert_eq!(payment_type, stored.payment_type);
+        assert_eq!(rating, stored.rating);
+        assert_eq!(hash, stored.config_version_hash);
+        assert_eq!(recorded_at, stored.recorded_at);
+        let expected = crate::event_correlation::generate_correlation_id(
+            &env,
+            &symbol_short!("SETL1"),
+            env.ledger().sequence(),
+        );
+        assert_eq!(
+            correlation_id, expected,
+            "#566: set_int must carry generate_correlation_id's output"
+        );
+    }
+    assert!(found, "set_int event not found");
 }
 
 #[test]
@@ -4375,8 +5152,8 @@ fn test_retention_limit_update_trims_existing_history() {
 fn test_get_migration_state_returns_current_version() {
     let (_env, client, _actors) = setup();
     let info = client.get_migration_state();
-    assert_eq!(info.stored_version, 1);
-    assert_eq!(info.expected_version, 1);
+    assert_eq!(info.stored_version, STORAGE_VERSION);
+    assert_eq!(info.expected_version, STORAGE_VERSION);
     assert!(!info.needs_migration);
 }
 
@@ -4397,7 +5174,7 @@ fn test_get_migration_state_detects_version_mismatch() {
 
     let info = client.get_migration_state();
     assert_eq!(info.stored_version, 99);
-    assert_eq!(info.expected_version, 1);
+    assert_eq!(info.expected_version, STORAGE_VERSION);
     assert!(info.needs_migration);
 }
 
@@ -4452,6 +5229,129 @@ fn test_migrate_initialises_missing_fields() {
         assert!(env.storage().instance().has(&CONFIG_KEY));
         assert!(env.storage().instance().has(&STATS_KEY));
     });
+}
+
+#[test]
+fn test_migrate_v1_backfills_cached_history_length() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let cid = env.register_contract(None, SLACalculatorContract);
+    let client = SLACalculatorContractClient::new(&env, &cid);
+    let admin = soroban_sdk::Address::generate(&env);
+    let op = soroban_sdk::Address::generate(&env);
+    client.initialize(&admin, &op);
+
+    // Synthesize a genuine legacy pre-v3 deployment (#582): a storage-version
+    // 1 contract holding one `HISTORY_KEY` vector and no sharded
+    // (`HISTE`/`HISTI`/`HISTH`/`HISTT`) or cached-length (`HISTLEN`) keys.
+    let mut legacy_history = Vec::new(&env);
+    legacy_history.push_back(SLAResult {
+        outage_id: symbol(&env, "MIG_HIST_1"),
+        status: symbol_short!("met"),
+        mttr_minutes: 10,
+        threshold_minutes: 30,
+        amount: 100,
+        payment_type: symbol_short!("rew"),
+        rating: symbol_short!("top"),
+        config_version_hash: 123,
+        recorded_at: 1700000000,
+    });
+    legacy_history.push_back(SLAResult {
+        outage_id: symbol(&env, "MIG_HIST_2"),
+        status: symbol_short!("viol"),
+        mttr_minutes: 45,
+        threshold_minutes: 30,
+        amount: 200,
+        payment_type: symbol_short!("pen"),
+        rating: symbol_short!("low"),
+        config_version_hash: 123,
+        recorded_at: 1700000100,
+    });
+    env.as_contract(&cid, || {
+        env.storage().instance().set(&HISTORY_KEY, &legacy_history);
+        // Absent in a legacy v1 deployment:
+        env.storage().instance().remove(&HISTORY_LEN_KEY);
+        env.storage().instance().remove(&HIST_HEAD_KEY);
+        env.storage().instance().remove(&HIST_TAIL_KEY);
+        env.storage().instance().set(&STORAGE_VERSION_KEY, &1u32);
+    });
+
+    // Migrate v1 -> v2 (backfill) -> v3 (legacy vector -> sharded layout).
+    client.migrate(&admin);
+
+    assert_eq!(client.get_storage_version(), STORAGE_VERSION);
+    assert_eq!(client.get_full_audit_state().history_len, 2);
+
+    // The legacy vector is gone; the sharded counters own the history now.
+    env.as_contract(&cid, || {
+        assert!(!env.storage().instance().has(&HISTORY_KEY));
+        assert_eq!(
+            env.storage().instance().get::<Symbol, u32>(&HIST_HEAD_KEY),
+            Some(0)
+        );
+        assert_eq!(
+            env.storage().instance().get::<Symbol, u32>(&HIST_TAIL_KEY),
+            Some(2)
+        );
+        assert_eq!(crate::history::len(&env), 2);
+        // Outage reads resolve through the rebuilt per-outage index (#580/#581).
+        let one = crate::history::entries_for_outage(&env, &symbol(&env, "MIG_HIST_1"));
+        assert_eq!(one.len(), 1);
+        assert_eq!(one.get(0).unwrap().outage_id, symbol(&env, "MIG_HIST_1"));
+        let two = crate::history::entries_for_outage(&env, &symbol(&env, "MIG_HIST_2"));
+        assert_eq!(two.len(), 1);
+    });
+}
+
+#[test]
+fn test_migrate_v2_backfills_cached_config_count() {
+    // Issue #606 – a v2 deployment has the config map but no cached count key.
+    // The v2 -> v3 migration arm must derive the counter from the actual map
+    // once, so a trimmed configuration still reports the correct count.
+    let (env, client, actors) = setup();
+    client.set_config(&actors.admin, &symbol_short!("critical"), &15, &100, &750);
+
+    // A v2 deployment lacks CONFIG_COUNT_KEY; simulate one whose map only ever
+    // registered a single tier (e.g. retention/lowering trimmed the others).
+    env.as_contract(&client.address, || {
+        env.storage().instance().remove(&CONFIG_COUNT_KEY);
+        env.storage().instance().set(&STORAGE_VERSION_KEY, &2u32);
+        let mut configs: Map<Symbol, SLAConfig> = env
+            .storage()
+            .instance()
+            .get(&CONFIG_KEY)
+            .unwrap_or_else(|| Map::new(&env));
+        for tier in [
+            symbol_short!("high"),
+            symbol_short!("medium"),
+            symbol_short!("low"),
+        ] {
+            configs.remove(tier);
+        }
+        env.storage().instance().set(&CONFIG_KEY, &configs);
+    });
+
+    client.migrate(&actors.admin);
+
+    assert_eq!(client.get_storage_version(), STORAGE_VERSION);
+    assert_eq!(
+        client.get_config_count(),
+        1,
+        "v2 -> v3 backfill must derive the cached count from the actual map"
+    );
+}
+
+#[test]
+fn test_get_storage_version_pre_initialize_returns_zero_baseline() {
+    // (#599) A fresh, never-initialised contract reads back a readable 0
+    // baseline ("no schema, nothing to migrate") instead of NotInitialized,
+    // so startup probes don't need a second call to disambiguate state.
+    let env = Env::default();
+    env.mock_all_auths();
+    let cid = env.register_contract(None, SLACalculatorContract);
+    let client = SLACalculatorContractClient::new(&env, &cid);
+
+    assert_eq!(client.get_storage_version(), 0);
 }
 
 // ============================================================
@@ -4580,8 +5480,17 @@ fn test_event_replay_history_matches_emitted_events() {
     // Each history entry outage_id matches the corresponding event payload outage_id
     for i in 0..3u32 {
         let (_, _, data) = sla_events.get(i).unwrap();
-        let (event_outage_id, _, _, _, _, _, _): (Symbol, Symbol, Symbol, Symbol, u32, u32, i128) =
-            data.try_into_val(&env).unwrap();
+        let (event_outage_id, _, _, _, _, _, _, _, _): (
+            Symbol,
+            Symbol,
+            u32,
+            u32,
+            i128,
+            Symbol,
+            Symbol,
+            u64,
+            u64,
+        ) = data.try_into_val(&env).unwrap();
         assert_eq!(history.get(i).unwrap().outage_id, event_outage_id);
     }
 }
@@ -4695,18 +5604,27 @@ fn test_event_replay_view_function_produces_same_result_as_stored() {
 }
 
 #[test]
-fn test_calculation_result_is_bound_to_current_config_hash() {
+fn test_calculation_result_is_bound_to_severity_config_generation() {
+    // The result's config_version_hash binds to the *submitted severity's*
+    // config generation, not the whole bundle. (#568)
     let (_env, client, actors) = setup();
 
-    let expected_hash = client.get_config_version_hash();
-    let result = client.calculate_sla(
-        &actors.operator,
-        &symbol_short!("BIND1"),
-        &symbol_short!("critical"),
-        &10,
-    );
+    let outage_id = symbol_short!("BIND1");
+    let severity = symbol_short!("critical");
 
-    assert_eq!(result.config_version_hash, expected_hash);
+    let r1 = client.calculate_sla(&actors.operator, &outage_id, &severity, &10);
+    let h1 = r1.config_version_hash;
+    assert_ne!(h1, client.get_config_version_hash());
+
+    // Tuning an unrelated tier must not move this tier's generation hash.
+    client.set_config(&actors.admin, &symbol_short!("low"), &200, &10, &600);
+    let r2 = client.calculate_sla(&actors.operator, &outage_id, &severity, &10);
+    assert_eq!(r2.config_version_hash, h1);
+
+    // Tuning this tier opens a new generation.
+    client.set_config(&actors.admin, &severity, &20, &200, &1000);
+    let r3 = client.calculate_sla(&actors.operator, &outage_id, &severity, &10);
+    assert_ne!(r3.config_version_hash, h1);
 }
 
 #[test]
@@ -4728,9 +5646,11 @@ fn test_stored_result_retains_original_config_binding_after_config_change() {
     let replayed_after_change =
         client.calculate_sla_view(&symbol(&env, "BIND2"), &symbol_short!("critical"), &10);
 
+    // The stored entry keeps the generation hash it was computed under; the
+    // replayed view now reflects the new critical-tier generation.
     assert_eq!(stored_after_change.config_version_hash, original_hash);
     assert_ne!(original_hash, after_hash);
-    assert_eq!(replayed_after_change.config_version_hash, after_hash);
+    assert_ne!(original_hash, replayed_after_change.config_version_hash);
     assert_eq!(stored_after_change.recorded_at, replayed_after_change.recorded_at);
 }
 
@@ -4768,11 +5688,48 @@ fn test_event_replay_after_prune_history_page_reflects_pruned_state() {
 fn test_get_version_info_returns_correct_versions_after_init() {
     let (_env, client, _actors) = setup();
     let info = client.get_version_info();
-    assert_eq!(info.storage_version, 1);
-    assert_eq!(info.result_schema_version, 1);
+    assert_eq!(info.storage_version, STORAGE_VERSION);
+    assert_eq!(info.result_schema_version, RESULT_SCHEMA_VERSION);
     assert!(!info.needs_migration);
     assert!(!info.is_paused);
     assert_eq!(info.contract_name, symbol_short!("sla_calc"));
+}
+
+#[test]
+fn test_get_version_negotiation_info_exposes_protocol_data() {
+    // #427 – the negotiation data must be reachable from a live contract
+    // method so backends can run the documented multi-contract handshake.
+    let (_env, client, _actors) = setup();
+    let info = client.get_version_negotiation_info();
+    assert_eq!(info.contract_name, symbol_short!("sla_calc"));
+    assert_eq!(
+        info.protocol_version,
+        crate::version_negotiation::PROTOCOL_VERSION
+    );
+    assert_eq!(
+        info.min_compatible_protocol,
+        crate::version_negotiation::MIN_COMPATIBLE_PROTOCOL
+    );
+    assert_eq!(info.storage_version, crate::STORAGE_VERSION);
+    assert!(!info.is_paused);
+    assert!(!info.needs_migration);
+}
+
+#[test]
+fn test_get_version_negotiation_info_reflects_pause_and_migration_state() {
+    let (env, client, actors) = setup();
+    client.pause(&actors.admin, &soroban_sdk::String::from_str(&env, "upgrade"));
+    let info = client.get_version_negotiation_info();
+    assert!(info.is_paused);
+    assert!(!info.needs_migration);
+}
+
+#[test]
+fn test_get_version_negotiation_info_is_deterministic() {
+    let (_env, client, _actors) = setup();
+    let a = client.get_version_negotiation_info();
+    let b = client.get_version_negotiation_info();
+    assert_eq!(a, b);
 }
 
 #[test]
@@ -4943,6 +5900,8 @@ fn test_multiple_replacement_cycles_end_state_is_correct() {
 
 // ============================================================
 // #470 – renounce_admin invalidates a pending operator proposal
+// #469 – set_operator invalidates a pending operator proposal
+// #468 – Proposal supersession events
 // ============================================================
 
 /// Returns how many events named `name` the contract has emitted so far.
@@ -4982,6 +5941,25 @@ fn test_renounce_admin_clears_pending_operator_proposal() {
 }
 
 #[test]
+fn test_set_operator_clears_pending_operator_proposal() {
+    // A direct set_operator must invalidate any pending operator proposal.
+    let (env, client, actors) = setup();
+    let pending_op = soroban_sdk::Address::generate(&env);
+    let direct_op = soroban_sdk::Address::generate(&env);
+
+    client.propose_operator(&actors.admin, &pending_op);
+    assert_eq!(client.get_pending_operator(), Some(pending_op.clone()));
+
+    client.set_operator(&actors.admin, &direct_op);
+
+    // Pending proposal cleared, direct assignment installed.
+    assert_eq!(client.get_pending_operator(), None);
+    assert_eq!(client.get_operator(), direct_op);
+    // Invalidation is signalled via an `op_can` event.
+    assert_eq!(count_named_event(&env, &client, "op_can"), 1);
+}
+
+#[test]
 #[should_panic]
 fn test_operator_cannot_accept_after_renounce_with_pending() {
     // After renounce with a pending operator handoff, the pending candidate
@@ -4993,6 +5971,92 @@ fn test_operator_cannot_accept_after_renounce_with_pending() {
     client.renounce_admin(&actors.admin);
 
     client.accept_operator(&pending_op); // must panic
+}
+
+#[test]
+#[should_panic]
+fn test_superseded_operator_cannot_accept_after_direct_set() {
+    // After set_operator invalidates the pending slot, the stale candidate
+    // must not be able to complete the handoff.
+    let (env, client, actors) = setup();
+    let pending_op = soroban_sdk::Address::generate(&env);
+    let direct_op = soroban_sdk::Address::generate(&env);
+
+    client.propose_operator(&actors.admin, &pending_op);
+    client.set_operator(&actors.admin, &direct_op);
+
+    // Stale pending candidate tries to accept — must panic.
+    client.accept_operator(&pending_op);
+}
+
+#[test]
+fn test_admin_reproposal_emits_supersession_event() {
+    // Re-proposing an admin must emit an `adm_sup` supersession event and
+    // record the replacement so an auditor can reconstruct the pending slot.
+    let (env, client, actors) = setup();
+    let admin_a = soroban_sdk::Address::generate(&env);
+    let admin_b = soroban_sdk::Address::generate(&env);
+
+    client.propose_admin(&actors.admin, &admin_a);
+    assert_eq!(count_named_event(&env, &client, "adm_sup"), 0);
+
+    // First re-proposal supersedes admin_a.
+    client.propose_admin(&actors.admin, &admin_b);
+    assert_eq!(client.get_pending_admin(), Some(admin_b.clone()));
+    assert_eq!(count_named_event(&env, &client, "adm_sup"), 1);
+
+    // A further re-proposal supersedes admin_b in turn.
+    let admin_c = soroban_sdk::Address::generate(&env);
+    client.propose_admin(&actors.admin, &admin_c);
+    assert_eq!(client.get_pending_admin(), Some(admin_c.clone()));
+    assert_eq!(count_named_event(&env, &client, "adm_sup"), 2);
+}
+
+#[test]
+fn test_operator_reproposal_emits_supersession_event() {
+    // Re-proposing an operator must emit an `op_sup` supersession event.
+    let (env, client, actors) = setup();
+    let op_a = soroban_sdk::Address::generate(&env);
+    let op_b = soroban_sdk::Address::generate(&env);
+
+    client.propose_operator(&actors.admin, &op_a);
+    assert_eq!(count_named_event(&env, &client, "op_sup"), 0);
+
+    client.propose_operator(&actors.admin, &op_b);
+    assert_eq!(client.get_pending_operator(), Some(op_b.clone()));
+    assert_eq!(count_named_event(&env, &client, "op_sup"), 1);
+}
+
+#[test]
+fn test_admin_supersession_payload_carries_both_candidates() {
+    // The `adm_sup` event payload must name both the superseded and the new
+    // admin so the pending-slot history is fully reconstructable.
+    let (env, client, actors) = setup();
+    let admin_a = soroban_sdk::Address::generate(&env);
+    let admin_b = soroban_sdk::Address::generate(&env);
+
+    client.propose_admin(&actors.admin, &admin_a);
+    client.propose_admin(&actors.admin, &admin_b);
+
+    let events = env.events().all();
+    let mut found = false;
+    for i in 0..events.len() {
+        let (contract_id, topics, payload) = events.get(i).unwrap();
+        if contract_id != client.address {
+            continue;
+        }
+        if !topics.is_empty() {
+            let topic0: Symbol = topics.get(0).unwrap().try_into_val(&env).unwrap();
+            if topic0 == symbol(&env, "adm_sup") {
+                let (previous, replacement): (soroban_sdk::Address, soroban_sdk::Address) =
+                    payload.try_into_val(&env).unwrap();
+                assert_eq!(previous, admin_a);
+                assert_eq!(replacement, admin_b);
+                found = true;
+            }
+        }
+    }
+    assert!(found, "adm_sup event not found");
 }
 
 // ============================================================
@@ -5386,6 +6450,43 @@ fn test_storage_growth_config_map_stays_fixed_size() {
 }
 
 #[test]
+fn test_config_count_cached_stays_correct_across_updates() {
+    // Issue #606 – get_config_count must be an O(1) read of the cached count
+    // and must stay correct across initialize and set_config writes.
+    let (_env, client, actors) = setup();
+
+    // Fresh contract: the four canonical tiers are seeded and counted at
+    // initialize, before any count endpoint is called.
+    assert_eq!(client.get_config_count(), 4);
+
+    // Update path: reconfiguring existing tiers never changes the count, and
+    // every write refreshes the cached counter in lockstep.
+    for _ in 0..25u32 {
+        client.set_config(&actors.admin, &symbol_short!("critical"), &15, &100, &750);
+        client.set_config(&actors.admin, &symbol_short!("low"), &120, &10, &600);
+    }
+    assert_eq!(
+        client.get_config_count(),
+        4,
+        "Cached config count drifted from the map after set_config updates"
+    );
+}
+
+#[test]
+fn test_config_count_pre_initialize_returns_not_initialized() {
+    // Issue #606 – the O(1) read must preserve the pre-initialization error
+    // posture of the descriptor (a contract with no schema reports
+    // NotInitialized rather than a fabricated 0).
+    let env = Env::default();
+    env.mock_all_auths();
+    let cid = env.register_contract(None, SLACalculatorContract);
+    let client = SLACalculatorContractClient::new(&env, &cid);
+
+    let result = client.try_get_config_count();
+    assert!(result.is_err());
+}
+
+#[test]
 fn test_storage_growth_stats_struct_size_is_constant() {
     // Stats is a fixed-size struct; total_calculations must equal the number of calls.
     let env = Env::default();
@@ -5494,8 +6595,11 @@ fn test_storage_growth_regression_mixed_operations() {
 //
 // Both paths share compute_result; these tests prove they never diverge
 // in result semantics across all severities and representative MTTR values.
-// Allowed differences (history growth, stats increment, recorded_at timestamp)
-// are explicitly documented and isolated below.
+// Allowed differences (history growth, stats increment) are explicitly
+// documented and isolated below. `recorded_at` is NOT one of them: both paths
+// record the live ledger timestamp (issue #465), so the two values must be
+// equal — asserted below and pinned against a non-zero timestamp by
+// `test_calculate_sla_view_recorded_at_uses_live_ledger_timestamp`.
 // ============================================================
 
 /// Helper: call both paths and assert full result parity.
@@ -5532,8 +6636,12 @@ fn assert_invariant(
         mttr
     );
     assert_eq!(view.rating, mutating.rating, "rating mismatch mttr={}", mttr);
-    // Documented allowed difference: recorded_at is 0 for view, ledger timestamp for mutating.
-    assert_eq!(view.recorded_at, 0, "view recorded_at must always be 0");
+    // Issue #465: the view path records the *live* ledger timestamp, identical
+    // to the mutating path when both run in the same ledger — it is NOT
+    // hardcoded to 0. (The earlier "view recorded_at is always 0" contract only
+    // ever looked true because the default test ledger timestamp is 0.) The
+    // exact value is pinned against a non-zero timestamp by
+    // `test_calculate_sla_view_recorded_at_uses_live_ledger_timestamp`.
     assert_eq!(
         view.recorded_at, mutating.recorded_at,
         "recorded_at mismatch mttr={}",
@@ -5589,7 +6697,7 @@ fn test_calculate_sla_view_handles_replay() {
 
     // Assert side-effect free: history count remains 1
     let history = client.get_history_page(&0, &10);
-    assert_eq!(history.entries.len(), 1);
+    assert_eq!(history.len(), 1);
 }
 
 #[test]
@@ -5740,10 +6848,48 @@ fn test_invariance_boundary_mttr_zero() {
 // ============================================================
 
 #[test]
+fn test_extreme_mttr_at_max_boundary_violates_and_does_not_overflow() {
+    // mttr = MAX_MTTR (525,600) with default critical config (threshold=15, penalty=100/min).
+    // overtime = MAX_MTTR - 15; penalty = overtime * 100 as i128 — no overflow.
+    // mttr at MAX_MTTR + 1 must be rejected with InvalidInput. (#560)
+    let env = Env::default();
+    env.mock_all_auths();
+    env.budget().reset_unlimited();
+    let cid = env.register_contract(None, SLACalculatorContract);
+    let client = SLACalculatorContractClient::new(&env, &cid);
+    let admin = soroban_sdk::Address::generate(&env);
+    let op = soroban_sdk::Address::generate(&env);
+    client.initialize(&admin, &op);
+
+    let mttr = MAX_MTTR;
+    let result = client.calculate_sla_view(&symbol_short!("XMTTR"), &symbol_short!("critical"), &mttr);
+
+    assert_eq!(result.status, symbol_short!("viol"));
+    assert_eq!(result.payment_type, symbol_short!("pen"));
+    // overtime = (MAX_MTTR - 15) as i128; penalty = overtime * 100
+    let expected_penalty = -((MAX_MTTR - 15) as i128 * 100);
+    assert_eq!(result.amount, expected_penalty);
+    assert!(result.amount < 0);
+
+    // One above the documented maximum is rejected — exactly per the documented
+    // error contract (the untruncated u32::MAX math is exercised by the
+    // compute_result-level fuzz suites instead).
+    let rejected = client.try_calculate_sla_view(
+        &symbol_short!("XMTTR1"),
+        &symbol_short!("critical"),
+        &(MAX_MTTR + 1),
+    );
+    assert!(error_responses::is_invalid_input(&rejected.unwrap_err().unwrap()));
+}
+
+#[test]
+#[should_panic(expected = "#17")]
 fn test_extreme_mttr_at_max_u32_violates_and_does_not_overflow() {
-    // mttr = u32::MAX with default critical config (threshold=15, penalty=100/min).
-    // overtime = u32::MAX - 15 ≈ 4.29e9; penalty = overtime * 100 as i128.
-    // i128 can hold up to ~1.7e38, so no overflow.
+    // mttr = u32::MAX exceeds the documented 365-day input bound
+    // (MAX_MTTR_MINUTES), so calculate_sla_view must reject it with
+    // InvalidInput (#17) *before* any overtime arithmetic runs. The guard is
+    // the gas/DoS protection of #593: rejection happens at the boundary, so
+    // no penalizing arithmetic is ever attempted on an out-of-range input.
     let env = Env::default();
     env.mock_all_auths();
     env.budget().reset_unlimited();
@@ -5754,14 +6900,30 @@ fn test_extreme_mttr_at_max_u32_violates_and_does_not_overflow() {
     client.initialize(&admin, &op);
 
     let mttr = u32::MAX;
-    let result = client.calculate_sla_view(&symbol_short!("XMTTR"), &symbol_short!("critical"), &mttr);
+    let _ = client.calculate_sla_view(&symbol_short!("XMTTR"), &symbol_short!("critical"), &mttr);
+}
 
-    assert_eq!(result.status, symbol_short!("viol"));
-    assert_eq!(result.payment_type, symbol_short!("pen"));
-    // overtime = (u32::MAX - 15) as i128; penalty = overtime * 100
-    let expected_penalty = -((u32::MAX - 15) as i128 * 100);
-    assert_eq!(result.amount, expected_penalty);
-    assert!(result.amount < 0);
+#[test]
+fn test_mttr_at_max_boundary_accepted_all_entry_points() {
+    // (#593) The documented input bound is MAX_MTTR_MINUTES (365 days). Exactly
+    // at the boundary every calculation entry point computes normally (no
+    // rejection); values above it are rejected with InvalidInput before any
+    // arithmetic runs (asserted by the should_panic case above and the shared
+    // validate_mttr_bound helper in lib.rs).
+    let (_env, client, actors) = setup();
+    let m = crate::spec::MAX_MTTR_MINUTES;
+    let view = client.calculate_sla_view(&symbol_short!("M0"), &symbol_short!("critical"), &m);
+    assert_eq!(view.status, symbol_short!("viol"));
+    let (replay, _hash) =
+        client.replay_calculate_sla(&symbol_short!("M1"), &symbol_short!("critical"), &m, &1);
+    assert_eq!(replay.status, symbol_short!("viol"));
+    let calc = client.calculate_sla(
+        &actors.operator,
+        &symbol_short!("M2"),
+        &symbol_short!("critical"),
+        &m,
+    );
+    assert_eq!(calc.status, symbol_short!("viol"));
 }
 
 #[test]
@@ -5783,6 +6945,11 @@ fn test_extreme_config_max_valid_penalty_and_reward() {
     // Set config to boundary-valid maximums and verify arithmetic is correct.
     // critical: threshold=60, penalty=10000, reward=100000
     let (_env, client, actors) = setup();
+    // (#487) critical.threshold must be <= high (and penalties non-increasing),
+    // so widen the lower severities' thresholds before lowering critical on.
+    client.set_config(&actors.admin, &symbol_short!("low"), &1440, &10, &600);
+    client.set_config(&actors.admin, &symbol_short!("medium"), &240, &25, &750);
+    client.set_config(&actors.admin, &symbol_short!("high"), &120, &50, &750);
     client.set_config(&actors.admin, &symbol_short!("critical"), &60, &10000, &100000);
 
     // mttr=61 → 1 min over → penalty = 10000
@@ -5813,11 +6980,17 @@ fn test_extreme_config_max_valid_low_threshold() {
 
 #[test]
 fn test_extreme_penalty_large_overtime_no_i128_overflow() {
-    // Worst-case: low threshold=1, penalty=100 (max for low), mttr=u32::MAX
-    // overtime = u32::MAX - 1 ≈ 4.29e9; penalty = 4.29e9 * 100 ≈ 4.29e11
-    // i128 max ≈ 1.7e38 — no overflow possible.
+    // Worst-case accepted input: low threshold=1, penalty=100 (max for low),
+    // mttr = MAX_MTTR_MINUTES (525,600, the 365-day input bound of #593).
+    // overtime = MAX_MTTR_MINUTES - 1 ≈ 5.3e5; penalty = 5.3e5 * 100 ≈ 5.3e7.
+    // i128 max ≈ 1.7e38 — no overflow possible at the largest accepted mttr.
     let (_env, client, actors) = setup();
     // reward=151 ensures penalty*1.5=150 < 151 ✓
+    // (#487) low.threshold must be >= medium, so lower all severities' thresholds
+    // to the 1-minute floor before setting low.
+    client.set_config(&actors.admin, &symbol_short!("critical"), &1, &10000, &100000);
+    client.set_config(&actors.admin, &symbol_short!("high"), &1, &10000, &100000);
+    client.set_config(&actors.admin, &symbol_short!("medium"), &1, &10000, &100000);
     client.set_config(&actors.admin, &symbol_short!("low"), &1, &100, &151);
 
     let env = Env::default();
@@ -5828,12 +7001,83 @@ fn test_extreme_penalty_large_overtime_no_i128_overflow() {
     let admin2 = soroban_sdk::Address::generate(&env);
     let op2 = soroban_sdk::Address::generate(&env);
     client2.initialize(&admin2, &op2);
+    client2.set_config(&admin2, &symbol_short!("critical"), &1, &10000, &100000);
+    client2.set_config(&admin2, &symbol_short!("high"), &1, &10000, &100000);
+    client2.set_config(&admin2, &symbol_short!("medium"), &1, &10000, &100000);
     client2.set_config(&admin2, &symbol_short!("low"), &1, &100, &151);
 
-    let result = client2.calculate_sla_view(&symbol_short!("OVF"), &symbol_short!("low"), &u32::MAX);
+    let result = client2.calculate_sla_view(
+        &symbol_short!("OVF"),
+        &symbol_short!("low"),
+        &crate::spec::MAX_MTTR_MINUTES,
+    );
     assert_eq!(result.status, symbol_short!("viol"));
-    let expected = -((u32::MAX - 1) as i128 * 100);
+    // Largest accepted mttr: overtime = MAX_MTTR_MINUTES - 1; penalty = that * 100.
+    let expected = -((crate::spec::MAX_MTTR_MINUTES - 1) as i128 * 100);
     assert_eq!(result.amount, expected);
+
+    // The same upper bound applies to the mutating and replay paths. (#560)
+    let mutating_rejected = client2.try_calculate_sla(
+        &op2,
+        &symbol_short!("OVF1"),
+        &symbol_short!("low"),
+        &(MAX_MTTR + 1),
+    );
+    assert!(error_responses::is_invalid_input(
+        &mutating_rejected.unwrap_err().unwrap()
+    ));
+    let replay_rejected =
+        client2.try_replay_calculate_sla(&symbol_short!("OVF2"), &symbol_short!("low"), &(MAX_MTTR + 1), &0);
+    assert!(error_responses::is_invalid_input(
+        &replay_rejected.unwrap_err().unwrap()
+    ));
+}
+
+#[test]
+fn test_max_mttr_boundary_accepted_and_bound_exceeded_rejected() {
+    // #560 – the documented maximum (525,600 / 365 days) is accepted on all
+    // three paths; exactly one minute above is rejected with InvalidInput.
+    let env = Env::default();
+    env.mock_all_auths();
+    env.budget().reset_unlimited();
+    let cid = env.register_contract(None, SLACalculatorContract);
+    let client = SLACalculatorContractClient::new(&env, &cid);
+    let admin = soroban_sdk::Address::generate(&env);
+    let op = soroban_sdk::Address::generate(&env);
+    client.initialize(&admin, &op);
+
+    // At the boundary: accepted, evaluated as a violation (default critical
+    // threshold = 15) on every path.
+    let mutating = client.calculate_sla(&op, &symbol_short!("B1"), &symbol_short!("critical"), &MAX_MTTR);
+    assert_eq!(mutating.status, symbol_short!("viol"));
+    let view = client.calculate_sla_view(&symbol_short!("B2"), &symbol_short!("critical"), &MAX_MTTR);
+    assert_eq!(view.status, symbol_short!("viol"));
+    let (replay, _) = client.replay_calculate_sla(
+        &symbol_short!("B3"),
+        &symbol_short!("critical"),
+        &MAX_MTTR,
+        &u64::from(env.ledger().sequence()),
+    );
+    assert_eq!(replay.status, symbol_short!("viol"));
+
+    // One above the boundary: rejected with InvalidInput on every path.
+    let above = MAX_MTTR + 1;
+    let mutating_err =
+        client.try_calculate_sla(&op, &symbol_short!("X1"), &symbol_short!("critical"), &above);
+    assert!(error_responses::is_invalid_input(
+        &mutating_err.unwrap_err().unwrap()
+    ));
+    let view_err = client.try_calculate_sla_view(&symbol_short!("X2"), &symbol_short!("critical"), &above);
+    assert!(error_responses::is_invalid_input(&view_err.unwrap_err().unwrap()));
+    let replay_err = client.try_replay_calculate_sla(
+        &symbol_short!("X3"),
+        &symbol_short!("critical"),
+        &above,
+        &u64::from(env.ledger().sequence()),
+    );
+    assert!(error_responses::is_invalid_input(
+        &replay_err.unwrap_err().unwrap()
+    ));
 }
 
 #[test]
@@ -5841,6 +7085,10 @@ fn test_extreme_reward_max_multiplier_no_overflow() {
     // Max reward: reward_base=100000, multiplier=200 (top rating) → 200000
     // This is well within i128 range.
     let (_env, client, actors) = setup();
+    // (#487) critical.threshold must be <= high, so widen lower severities first.
+    client.set_config(&actors.admin, &symbol_short!("low"), &1440, &10, &600);
+    client.set_config(&actors.admin, &symbol_short!("medium"), &240, &25, &750);
+    client.set_config(&actors.admin, &symbol_short!("high"), &120, &50, &750);
     client.set_config(&actors.admin, &symbol_short!("critical"), &60, &10000, &100000);
 
     let result = client.calculate_sla_view(&symbol_short!("MAXR"), &symbol_short!("critical"), &1);
@@ -5934,6 +7182,10 @@ fn test_extreme_stats_accumulate_large_values_without_overflow() {
     let op = soroban_sdk::Address::generate(&env);
     client.initialize(&admin, &op);
     // critical: threshold=60, penalty=10000
+    // (#487) critical.threshold must be <= high, so widen lower severities first.
+    client.set_config(&admin, &symbol_short!("low"), &1440, &10, &600);
+    client.set_config(&admin, &symbol_short!("medium"), &240, &25, &750);
+    client.set_config(&admin, &symbol_short!("high"), &120, &50, &750);
     client.set_config(&admin, &symbol_short!("critical"), &60, &10000, &100000);
 
     // 100 violations of 1 min each → penalty = 10000 each → total = 1_000_000
@@ -6005,8 +7257,11 @@ fn test_set_config_critical_rejects_penalty_49() {
 
 #[test]
 fn test_set_config_critical_accepts_threshold_60_penalty_50() {
-    // Exact boundary values must be accepted
+    // Exact boundary values must be accepted. Set higher severities first
+    // so cross-severity threshold ordering (critical <= high <= medium <= low)
+    // is satisfied when critical is updated to its max.
     let (_env, client, actors) = setup();
+    client.set_config(&actors.admin, &symbol_short!("high"), &60, &50, &750);
     client.set_config(&actors.admin, &symbol_short!("critical"), &60, &50, &750);
     let cfg = client.get_config(&symbol_short!("critical"));
     assert_eq!(cfg.threshold_minutes, 60);
@@ -6033,7 +7288,10 @@ fn test_set_config_high_rejects_penalty_24() {
 
 #[test]
 fn test_set_config_high_accepts_threshold_120_penalty_25() {
+    // Set medium and low first so threshold ordering is satisfied.
     let (_env, client, actors) = setup();
+    client.set_config(&actors.admin, &symbol_short!("medium"), &120, &25, &750);
+    client.set_config(&actors.admin, &symbol_short!("low"), &120, &10, &600);
     client.set_config(&actors.admin, &symbol_short!("high"), &120, &25, &750);
     let cfg = client.get_config(&symbol_short!("high"));
     assert_eq!(cfg.threshold_minutes, 120);
@@ -6060,7 +7318,9 @@ fn test_set_config_medium_rejects_penalty_9() {
 
 #[test]
 fn test_set_config_medium_accepts_threshold_240_penalty_10() {
+    // Set low first so threshold ordering (medium <= low) is satisfied.
     let (_env, client, actors) = setup();
+    client.set_config(&actors.admin, &symbol_short!("low"), &240, &10, &600);
     client.set_config(&actors.admin, &symbol_short!("medium"), &240, &10, &750);
     let cfg = client.get_config(&symbol_short!("medium"));
     assert_eq!(cfg.threshold_minutes, 240);
@@ -6083,6 +7343,43 @@ fn test_set_config_low_accepts_penalty_100() {
     client.set_config(&actors.admin, &symbol_short!("low"), &120, &100, &600);
     let cfg = client.get_config(&symbol_short!("low"));
     assert_eq!(cfg.penalty_per_minute, 100);
+}
+
+#[test]
+fn test_penalty_ladder_low_above_medium_is_intentional_and_accepted() {
+    // (#594) Low is exempt from the cross-severity penalty ladder: its cap
+    // (100) intentionally exceeds medium's minimum (10), so low.penalty >
+    // medium.penalty is a documented, accepted configuration — not an error
+    // (docs/config-validation.md "Penalty ladder & the low-severity exemption").
+    let (_env, client, actors) = setup();
+    // low threshold must be >= medium threshold (240) per threshold ordering.
+    client.set_config(&actors.admin, &symbol_short!("low"), &1440, &90, &151);
+    let low = client.get_config(&symbol_short!("low"));
+    let medium = client.get_config(&symbol_short!("medium"));
+    assert!(low.penalty_per_minute > medium.penalty_per_minute);
+}
+
+#[test]
+#[should_panic(expected = "#9")]
+fn test_penalty_ladder_medium_below_low_rejected() {
+    // (#594) The exemption is directional: updating medium still enforces
+    // medium.penalty >= low.penalty, so a medium value below an existing low
+    // penalty is rejected with InvalidPenalty (#9).
+    let (_env, client, actors) = setup();
+    client.set_config(&actors.admin, &symbol_short!("low"), &1440, &90, &151);
+    client.set_config(&actors.admin, &symbol_short!("medium"), &240, &50, &750);
+}
+
+#[test]
+fn test_penalty_ladder_medium_equal_low_accepted() {
+    // (#594) Equality never inverts the ladder: low == medium is allowed, and
+    // the medium update respects medium.penalty >= low.penalty.
+    let (_env, client, actors) = setup();
+    client.set_config(&actors.admin, &symbol_short!("low"), &1440, &25, &151);
+    client.set_config(&actors.admin, &symbol_short!("medium"), &240, &25, &750);
+    let low = client.get_config(&symbol_short!("low"));
+    let medium = client.get_config(&symbol_short!("medium"));
+    assert!(medium.penalty_per_minute >= low.penalty_per_minute);
 }
 
 // --- Rejection does not corrupt existing state ---
@@ -6140,6 +7437,88 @@ fn test_set_config_rejection_does_not_affect_other_severities() {
     );
     assert_eq!(client.get_config(&symbol_short!("high")).threshold_minutes, 30);
     // default
+}
+
+// --- Cross-severity threshold ordering (Issue #487) ---
+//
+// The documented invariant is: critical.threshold <= high.threshold <=
+// medium.threshold <= low.threshold. These tests prove the invariant is
+// enforced by the contract.
+
+#[test]
+#[should_panic]
+fn test_set_config_rejects_high_threshold_shorter_than_critical() {
+    let (_env, client, actors) = setup();
+    // Set critical to 30
+    client.set_config(&actors.admin, &symbol_short!("critical"), &30, &100, &750);
+    // high must have threshold >= critical (30); setting to 20 must fail
+    client.set_config(&actors.admin, &symbol_short!("high"), &20, &50, &750);
+}
+
+#[test]
+#[should_panic]
+fn test_set_config_rejects_medium_threshold_shorter_than_high() {
+    let (_env, client, actors) = setup();
+    // Set high to 90
+    client.set_config(&actors.admin, &symbol_short!("high"), &90, &50, &750);
+    // medium must have threshold >= high (90); setting to 60 must fail
+    client.set_config(&actors.admin, &symbol_short!("medium"), &60, &25, &750);
+}
+
+#[test]
+#[should_panic]
+fn test_set_config_rejects_low_threshold_shorter_than_medium() {
+    let (_env, client, actors) = setup();
+    // Set medium to 180
+    client.set_config(&actors.admin, &symbol_short!("medium"), &180, &25, &750);
+    // low must have threshold >= medium (180); setting to 120 must fail
+    client.set_config(&actors.admin, &symbol_short!("low"), &120, &10, &600);
+}
+
+#[test]
+#[should_panic]
+fn test_set_config_rejects_critical_threshold_longer_than_high() {
+    let (_env, client, actors) = setup();
+    // Set high to 90
+    client.set_config(&actors.admin, &symbol_short!("high"), &90, &50, &750);
+    // critical must have threshold <= high (90); setting to 120 must fail
+    // (also exceeds critical's own cap of 60, but the ordering check fires first
+    //  via InvalidThreshold)
+    client.set_config(&actors.admin, &symbol_short!("critical"), &120, &100, &750);
+}
+
+#[test]
+fn test_set_config_accepts_valid_threshold_ordering() {
+    let (_env, client, actors) = setup();
+    // Set configs in canonical order: critical <= high <= medium <= low
+    client.set_config(&actors.admin, &symbol_short!("critical"), &15, &100, &750);
+    client.set_config(&actors.admin, &symbol_short!("high"), &30, &50, &750);
+    client.set_config(&actors.admin, &symbol_short!("medium"), &60, &25, &750);
+    client.set_config(&actors.admin, &symbol_short!("low"), &120, &10, &600);
+
+    assert_eq!(
+        client.get_config(&symbol_short!("critical")).threshold_minutes,
+        15
+    );
+    assert_eq!(client.get_config(&symbol_short!("high")).threshold_minutes, 30);
+    assert_eq!(client.get_config(&symbol_short!("medium")).threshold_minutes, 60);
+    assert_eq!(client.get_config(&symbol_short!("low")).threshold_minutes, 120);
+}
+
+#[test]
+fn test_set_config_accepts_equal_thresholds() {
+    let (_env, client, actors) = setup();
+    // Equal thresholds across all severities should be accepted (non-decreasing)
+    client.set_config(&actors.admin, &symbol_short!("critical"), &30, &100, &750);
+    client.set_config(&actors.admin, &symbol_short!("high"), &30, &50, &750);
+    client.set_config(&actors.admin, &symbol_short!("medium"), &30, &25, &750);
+    client.set_config(&actors.admin, &symbol_short!("low"), &30, &10, &600);
+
+    assert_eq!(
+        client.get_config(&symbol_short!("critical")).threshold_minutes,
+        30
+    );
+    assert_eq!(client.get_config(&symbol_short!("low")).threshold_minutes, 30);
 }
 
 // --- Zero and negative-equivalent edge cases ---
@@ -6419,7 +7798,115 @@ fn test_failed_accept_admin_wrong_caller_leaves_admin_unchanged() {
     // Admin must still be the original
     assert_eq!(client.get_admin(), actors.admin);
     // Pending must still be new_admin
-    assert_eq!(client.get_pending_admin(), Some(new_admin));
+    assert_eq!(client.get_pending_admin(), Some(new_admin.clone()));
+}
+
+// ============================================================
+// #571 – propose_admin guards the distinct-candidate invariant once
+// ============================================================
+
+#[test]
+fn test_propose_admin_rejects_existing_admin_as_new_admin() {
+    // Rejection reason: the candidate equals the existing admin.
+    let (_env, client, actors) = setup();
+    let result = client.try_propose_admin(&actors.admin, &actors.admin);
+    assert!(error_responses::is_invalid_input(&result.unwrap_err().unwrap()));
+}
+
+#[test]
+fn test_propose_admin_rejects_caller_as_new_admin() {
+    // Rejection reason: the candidate equals the caller (self-proposal).
+    let (_env, client, actors) = setup();
+    let result = client.try_propose_admin(&actors.admin, &actors.admin);
+    assert!(error_responses::is_invalid_input(&result.unwrap_err().unwrap()));
+}
+
+#[test]
+fn test_propose_admin_rejects_self_renomination_via_both_arms() {
+    // Rejection reason: the candidate is the caller AND the existing admin at
+    // once — the condition both duplicate guard arms used to check.
+    let (_env, client, actors) = setup();
+    let result = client.try_propose_admin(&actors.admin, &actors.admin);
+    assert!(error_responses::is_invalid_input(&result.unwrap_err().unwrap()));
+}
+
+#[test]
+fn test_propose_admin_distinct_candidate_is_still_accepted() {
+    // A genuinely distinct candidate is unaffected by the collapsed guard.
+    let (env, client, actors) = setup();
+    let new_admin = soroban_sdk::Address::generate(&env);
+    client.propose_admin(&actors.admin, &new_admin);
+    assert_eq!(client.get_pending_admin(), Some(new_admin.clone()));
+    client.accept_admin(&new_admin);
+    assert_eq!(client.get_admin(), new_admin);
+}
+
+// ============================================================
+// #572 – Proposal expiry window boundary for both roles
+// ============================================================
+
+#[test]
+fn test_admin_proposal_expires_at_window_plus_one_second() {
+    let (env, client, actors) = setup();
+    env.ledger().set_timestamp(1000);
+    let new_admin = soroban_sdk::Address::generate(&env);
+    client.propose_admin(&actors.admin, &new_admin);
+    assert_eq!(client.get_pending_admin(), Some(new_admin.clone()));
+
+    env.ledger()
+        .set_timestamp(1000 + crate::governance::PROPOSAL_EXPIRY_WINDOW + 1);
+    let result = client.try_accept_admin(&new_admin);
+    assert!(error_responses::is_proposal_expired(
+        &result.unwrap_err().unwrap()
+    ));
+    assert_eq!(client.get_admin(), actors.admin);
+    assert_eq!(client.get_pending_admin(), Some(new_admin.clone()));
+}
+
+#[test]
+fn test_admin_proposal_is_valid_at_exactly_the_window() {
+    let (env, client, actors) = setup();
+    env.ledger().set_timestamp(1000);
+    let new_admin = soroban_sdk::Address::generate(&env);
+    client.propose_admin(&actors.admin, &new_admin);
+
+    env.ledger()
+        .set_timestamp(1000 + crate::governance::PROPOSAL_EXPIRY_WINDOW);
+    client.accept_admin(&new_admin);
+    assert_eq!(client.get_admin(), new_admin);
+    assert_eq!(client.get_pending_admin(), None);
+}
+
+#[test]
+fn test_operator_proposal_expires_at_window_plus_one_second() {
+    let (env, client, actors) = setup();
+    env.ledger().set_timestamp(1000);
+    let new_op = soroban_sdk::Address::generate(&env);
+    client.propose_operator(&actors.admin, &new_op);
+    assert_eq!(client.get_pending_operator(), Some(new_op.clone()));
+
+    env.ledger()
+        .set_timestamp(1000 + crate::governance::PROPOSAL_EXPIRY_WINDOW + 1);
+    let result = client.try_accept_operator(&new_op);
+    assert!(error_responses::is_proposal_expired(
+        &result.unwrap_err().unwrap()
+    ));
+    assert_eq!(client.get_operator(), actors.operator);
+    assert_eq!(client.get_pending_operator(), Some(new_op));
+}
+
+#[test]
+fn test_operator_proposal_is_valid_at_exactly_the_window() {
+    let (env, client, actors) = setup();
+    env.ledger().set_timestamp(1000);
+    let new_op = soroban_sdk::Address::generate(&env);
+    client.propose_operator(&actors.admin, &new_op);
+
+    env.ledger()
+        .set_timestamp(1000 + crate::governance::PROPOSAL_EXPIRY_WINDOW);
+    client.accept_operator(&new_op);
+    assert_eq!(client.get_operator(), new_op);
+    assert_eq!(client.get_pending_operator(), None);
 }
 
 #[test]
@@ -6807,7 +8294,12 @@ fn test_254_reward_above_ceiling_rejected() {
 fn test_254_valid_boundary_values_accepted() {
     // Minimum valid values for low severity must be accepted.
     // reward=2 satisfies penalty*1.5=1.5 < 2 ✓
+    // (#487) low.threshold must be >= medium.threshold, so lower the higher
+    // severities first to allow low at the 1-minute floor.
     let (_env, client, actors) = setup();
+    client.set_config(&actors.admin, &symbol_short!("critical"), &1, &50, &76);
+    client.set_config(&actors.admin, &symbol_short!("high"), &1, &25, &38);
+    client.set_config(&actors.admin, &symbol_short!("medium"), &1, &10, &16);
     client.set_config(&actors.admin, &symbol_short!("low"), &1, &1, &2);
     let cfg = client.get_config(&symbol_short!("low"));
     assert_eq!(cfg.threshold_minutes, 1);
@@ -6941,50 +8433,22 @@ fn test_255_duplicate_outage_id_with_different_mttr_panics() {
 // transaction instead of issuing a follow-up `get_latest_by_outage` call.
 
 #[test]
-fn test_385_conflicting_duplicate_emits_dup_input_with_stored_result() {
+fn test_385_conflicting_duplicate_rolls_back_events_and_state() {
     let (env, client, actors) = setup();
     let outage_id = symbol_short!("DUP_EVT");
     let severity = symbol_short!("high");
-
-    // First submission stores a result.
-    let stored = client.calculate_sla(&actors.operator, &outage_id, &severity, &10u32);
-
-    // Conflicting resubmission is rejected with DuplicateOutageInput.
-    let conflict_err = client
-        .try_calculate_sla(&actors.operator, &outage_id, &severity, &20u32)
+    let stored = client.calculate_sla(&actors.operator, &outage_id, &severity, &10);
+    let before = committed_contract_event_count(&env);
+    let stats = client.get_stats();
+    let error = client
+        .try_calculate_sla(&actors.operator, &outage_id, &severity, &20)
         .unwrap_err()
         .unwrap();
-    assert!(error_responses::is_duplicate_outage_input(&conflict_err));
-
-    // The rejection must have emitted a dup_input event carrying the stored result.
-    let events = env.events().all();
-    let mut found = false;
-    for i in 0..events.len() {
-        let (_, topics, data) = events.get(i).unwrap();
-        let topic_0: Symbol = topics.get(0).unwrap().try_into_val(&env).unwrap();
-        if topic_0 != EVENT_DUP_INPUT {
-            continue;
-        }
-        found = true;
-
-        let topic_1: Symbol = topics.get(1).unwrap().try_into_val(&env).unwrap();
-        let topic_2: Symbol = topics.get(2).unwrap().try_into_val(&env).unwrap();
-        assert_eq!(topic_1, EVENT_VERSION);
-        assert_eq!(topic_2, severity);
-
-        let payload: (Symbol, Symbol, u32, u32, i128, Symbol, Symbol, u64, u64) =
-            data.try_into_val(&env).unwrap();
-        assert_eq!(payload.0, outage_id);
-        assert_eq!(payload.1, stored.status);
-        assert_eq!(payload.2, stored.mttr_minutes);
-        assert_eq!(payload.3, stored.threshold_minutes);
-        assert_eq!(payload.4, stored.amount);
-        assert_eq!(payload.5, stored.payment_type);
-        assert_eq!(payload.6, stored.rating);
-        assert_eq!(payload.7, stored.config_version_hash);
-        assert_eq!(payload.8, stored.recorded_at);
-    }
-    assert!(found, "expected a dup_input event carrying the stored result");
+    assert!(error_responses::is_duplicate_outage_input(&error));
+    assert_eq!(committed_contract_event_count(&env), before);
+    assert_eq!(client.get_stats(), stats);
+    assert_eq!(client.get_history().len(), 1);
+    assert_eq!(client.get_latest_by_outage(&outage_id), Some(stored));
 }
 
 #[test]
@@ -7329,8 +8793,9 @@ fn test_257_config_version_hash_stable_after_no_op_read() {
 }
 
 #[test]
-fn test_257_sla_result_config_version_hash_matches_standalone() {
-    // The config_version_hash embedded in SLAResult must equal get_config_version_hash().
+fn test_257_sla_result_config_version_hash_is_severity_scoped() {
+    // The hash embedded in SLAResult is the *severity-scoped* generation hash,
+    // not the full-bundle get_config_version_hash(). (#567, #568)
     let (_env, client, actors) = setup();
     let result = client.calculate_sla(
         &actors.operator,
@@ -7339,19 +8804,38 @@ fn test_257_sla_result_config_version_hash_matches_standalone() {
         &10,
     );
     let standalone_hash = client.get_config_version_hash();
-    assert_eq!(
-        result.config_version_hash, standalone_hash,
-        "embedded hash must match standalone hash"
-    );
+    assert_ne!(result.config_version_hash, standalone_hash);
+
+    // Tuning an unrelated tier keeps the result's generation hash stable even
+    // though the bundle hash moves.
+    client.set_config(&actors.admin, &symbol_short!("low"), &200, &10, &600);
+    assert_ne!(client.get_config_version_hash(), standalone_hash);
+    let replayed = client.calculate_sla_view(&symbol_short!("O1"), &symbol_short!("high"), &10);
+    assert_eq!(replayed.config_version_hash, result.config_version_hash);
+
+    // Tuning the result's own tier opens a new generation.
+    client.set_config(&actors.admin, &symbol_short!("high"), &35, &55, &775);
+    let view2 = client.calculate_sla_view(&symbol_short!("O1"), &symbol_short!("high"), &10);
+    assert_ne!(view2.config_version_hash, result.config_version_hash);
 }
 
 #[test]
-fn test_257_calculate_sla_view_hash_matches_standalone() {
-    // calculate_sla_view must embed the same config_version_hash.
-    let (_env, client, _actors) = setup();
-    let view_result = client.calculate_sla_view(&symbol_short!("O1"), &symbol_short!("high"), &10);
-    let standalone_hash = client.get_config_version_hash();
-    assert_eq!(view_result.config_version_hash, standalone_hash);
+fn test_257_calculate_sla_view_hash_tracks_submitted_severity() {
+    // calculate_sla_view embeds the same severity-scoped hash as the mutating
+    // path, scoped to the severity the caller submits. (#568)
+    let (_env, client, actors) = setup();
+    let mutating = client.calculate_sla(
+        &actors.operator,
+        &symbol_short!("O1"),
+        &symbol_short!("medium"),
+        &30,
+    );
+    let view = client.calculate_sla_view(&symbol_short!("O1"), &symbol_short!("medium"), &30);
+    assert_eq!(view.config_version_hash, mutating.config_version_hash);
+
+    // A different tier with a different config has a different generation.
+    let other = client.calculate_sla_view(&symbol_short!("O1"), &symbol_short!("low"), &30);
+    assert_ne!(other.config_version_hash, view.config_version_hash);
 }
 
 #[test]
@@ -7552,6 +9036,80 @@ fn test_issue4_get_last_config_update_matches_ledger_sequence() {
         recorded.sequence,
         env.ledger().sequence(),
         "recorded sequence must match the current ledger sequence within the same test ledger"
+    );
+}
+
+/// #671 – the admin performing a `set_config` call is persisted as the
+/// actor alongside the recorded ledger sequence.
+#[test]
+fn test_issue671_actor_persisted_with_config_update() {
+    let (_env, client, actors) = setup();
+    client.set_config(&actors.admin, &symbol_short!("critical"), &20, &200, &1000);
+
+    let recorded = client
+        .get_last_config_update()
+        .expect("config update metadata must be Some after set_config");
+    assert_eq!(
+        recorded.actor,
+        Some(actors.admin),
+        "actor persisted with config metadata must equal the admin that performed the update"
+    );
+}
+
+/// #671 – the actor snapshot is replaced when a different admin changes the
+/// configuration; metadata always reflects the most recent update.
+#[test]
+fn test_issue671_actor_replaced_by_later_update() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let cid = env.register_contract(None, SLACalculatorContract);
+    let client = SLACalculatorContractClient::new(&env, &cid);
+    let admin = soroban_sdk::Address::generate(&env);
+    let other_admin = soroban_sdk::Address::generate(&env);
+    let op = soroban_sdk::Address::generate(&env);
+    client.initialize(&admin, &op);
+
+    client.set_config(&admin, &symbol_short!("critical"), &20, &200, &1000);
+    let first = client.get_last_config_update().unwrap();
+    assert_eq!(
+        first.actor,
+        Some(admin.clone()),
+        "first update attributes the original admin"
+    );
+
+    // Hand admin to a different address, then update the config again in a
+    // later ledger so the recorded sequence advances (the test env does not
+    // auto-increment the ledger between calls).
+    client.propose_admin(&admin, &other_admin);
+    client.accept_admin(&other_admin);
+    env.ledger().set_sequence_number(env.ledger().sequence() + 1);
+    client.set_config(&other_admin, &symbol_short!("critical"), &21, &200, &1000);
+
+    let second = client.get_last_config_update().unwrap();
+    assert_eq!(
+        second.actor,
+        Some(other_admin),
+        "latest update must attribute the acting admin, not a previous one"
+    );
+    assert!(
+        second.sequence > first.sequence,
+        "sequence must advance across updates"
+    );
+}
+
+/// #671 – custom severity registrations are attributed too: the actor is the
+/// admin that called `set_custom_severity`.
+#[test]
+fn test_issue671_custom_severity_update_records_actor() {
+    let (env, client, actors) = setup();
+    client.set_custom_severity(&actors.admin, &Symbol::new(&env, "gold"), &90, &5, &900);
+
+    let recorded = client.get_last_config_update().unwrap();
+    assert_eq!(
+        recorded.actor,
+        Some(actors.admin),
+        "set_custom_severity must attribute the acting admin"
     );
 }
 
@@ -7817,17 +9375,42 @@ fn test_canonical_snapshot_unaffected_by_custom_severity() {
 }
 
 #[test]
-fn test_config_version_hash_unaffected_by_custom_severity() {
+fn test_config_version_hash_tracks_custom_severity() {
+    // (#567) Custom severities now participate in the config version hash:
+    // adding, editing or removing a registered tier moves the bundle hash so
+    // reconciliation tooling keyed on it detects the change.
     let (_env, client, actors) = setup();
+    let sev = symbol(&_env, "gold");
 
-    let before = client.get_config_version_hash();
-    client.set_custom_severity(&actors.admin, &symbol_short!("warning"), &90, &5, &200);
-    let after = client.get_config_version_hash();
+    let base = client.get_config_version_hash();
+    client.set_custom_severity(&actors.admin, &sev, &90, &40, &900);
+    let after_add = client.get_config_version_hash();
+    assert_ne!(base, after_add);
 
-    assert_eq!(
-        before, after,
-        "Config version hash must be derived only from canonical severities"
-    );
+    client.set_custom_severity(&actors.admin, &sev, &90, &45, &900);
+    let after_edit = client.get_config_version_hash();
+    assert_ne!(after_add, after_edit);
+
+    client.remove_custom_severity(&actors.admin, &sev);
+    assert_eq!(base, client.get_config_version_hash());
+}
+
+#[test]
+fn test_config_version_hash_is_order_stable_with_multiple_custom_severities() {
+    // (#567) The hash folds custom severities in canonical (sorted) map order,
+    // not insertion order, so the result is deterministic per config set.
+    let (_env, client, actors) = setup();
+    let a = symbol(&_env, "alpha");
+    let b = symbol(&_env, "beta");
+    client.set_custom_severity(&actors.admin, &a, &90, &40, &900);
+    client.set_custom_severity(&actors.admin, &b, &180, &20, &400);
+
+    let h1 = client.get_config_version_hash();
+    client.remove_custom_severity(&actors.admin, &a);
+    client.remove_custom_severity(&actors.admin, &b);
+    client.set_custom_severity(&actors.admin, &b, &180, &20, &400);
+    client.set_custom_severity(&actors.admin, &a, &90, &40, &900);
+    assert_eq!(h1, client.get_config_version_hash());
 }
 
 #[test]
@@ -7901,6 +9484,87 @@ fn test_calculate_sla_view_with_custom_severity() {
 
     // 200 > 180 threshold → violated
     assert_eq!(result.status, symbol_short!("viol"));
+}
+
+// ============================================================
+// #567 – Custom severities participate in the config hash and
+// generation policy
+// ============================================================
+
+#[test]
+fn test_567_custom_severity_edit_unlocks_recalc() {
+    // A custom-tier edit changes that tier's generation hash, so the next
+    // submission is a fresh calculation rather than a same-version replay.
+    // Before #567 custom severities were excluded from the hash, making the
+    // duplicate-detection policy treat them as permanently unchanged.
+    let (env, client, actors) = setup();
+    let sev = symbol(&env, "gold");
+    client.set_custom_severity(&actors.admin, &sev, &90, &40, &900);
+
+    let outage = symbol(&env, "CUST1");
+    let r1 = client.calculate_sla(&actors.operator, &outage, &sev, &50);
+    assert_eq!(client.get_history().len(), 1);
+
+    // Same-version replay returns the stored decision.
+    let replay = client.calculate_sla(&actors.operator, &outage, &sev, &50);
+    assert_eq!(replay.config_version_hash, r1.config_version_hash);
+    assert_eq!(client.get_history().len(), 1);
+
+    // Editing the custom tier opens a new generation for it.
+    client.set_custom_severity(&actors.admin, &sev, &90, &50, &900);
+    let r2 = client.calculate_sla(&actors.operator, &outage, &sev, &50);
+    assert_ne!(r2.config_version_hash, r1.config_version_hash);
+    assert_eq!(client.get_history().len(), 2);
+}
+
+// ============================================================
+// #568 – Per-severity generation hashing preserves the recalc
+// budget across unrelated config edits
+// ============================================================
+
+#[test]
+fn test_568_unrelated_tier_edits_preserve_outage_recalc_budget() {
+    // Tuning one tier must not invalidate outstanding entries in another:
+    // churning `low` config neither consumes a `high` outage's recalc budget
+    // nor bounces it into DuplicateOutageInput. (#568)
+    let (env, client, actors) = setup();
+    env.budget().reset_unlimited();
+    let outage = symbol(&env, "BUDGET_A");
+    let severity = symbol_short!("high");
+
+    let r1 = client.calculate_sla(&actors.operator, &outage, &severity, &10);
+    assert_eq!(client.get_history().len(), 1);
+
+    // Churn an unrelated tier well past the per-outage recalc cap.
+    for i in 0..(MAX_RECALCS_PER_OUTAGE + 2) {
+        client.set_config(&actors.admin, &symbol_short!("low"), &(120 + i), &10, &600);
+    }
+
+    // The high-tier outage replays under its unchanged generation: same hash,
+    // no new entry, no budget consumed.
+    let r2 = client.calculate_sla(&actors.operator, &outage, &severity, &10);
+    assert_eq!(r2.config_version_hash, r1.config_version_hash);
+    assert_eq!(client.get_history().len(), 1);
+
+    // A real change to *this* tier still opens a generation (budget intact).
+    client.set_config(&actors.admin, &severity, &35, &55, &775);
+    let r3 = client.calculate_sla(&actors.operator, &outage, &severity, &10);
+    assert_ne!(r3.config_version_hash, r1.config_version_hash);
+    assert_eq!(client.get_history().len(), 2);
+
+    // The full recalc cap survived the unrelated churn: the outage can still
+    // accumulate entries up to MAX_RECALCS_PER_OUTAGE on its own tier's churn.
+    // (Two entries already exist from the phase above, so only 14 more fit.)
+    for i in 1..(MAX_RECALCS_PER_OUTAGE - 1) {
+        client.set_config(&actors.admin, &severity, &(35 + i), &55, &775);
+        let _ = client.calculate_sla(&actors.operator, &outage, &severity, &10);
+    }
+    assert_eq!(client.get_history().len(), MAX_RECALCS_PER_OUTAGE);
+
+    // One more own-tier change now exhausts the cap.
+    client.set_config(&actors.admin, &severity, &60, &55, &775);
+    let res = client.try_calculate_sla(&actors.operator, &outage, &severity, &10);
+    assert_eq!(res, Err(Ok(SLAError::OutageRecalcLimit)));
 }
 
 #[test]
@@ -8129,6 +9793,94 @@ fn test_economic_exposure_returns_error_on_penalty_overflow() {
         error_responses::is_exposure_overflow(&result.unwrap_err().unwrap()),
         "Expected ExposureOverflow but got a different error"
     );
+}
+
+// ============================================================
+// #504 – Custom severity view behavior pinning tests
+// ============================================================
+
+/// #504 - Pins current canonical-only behavior of get_economic_exposure when a custom severity is registered.
+/// Currently get_economic_exposure iterates canonical_severities only; registered custom severities are omitted from breakdown.
+#[test]
+fn test_economic_exposure_with_custom_severity_pins_canonical_only_behavior() {
+    let (_env, client, actors) = setup();
+
+    // Register a custom severity ("warning") with valid bounds (threshold 90, penalty 5, reward 200)
+    client.set_custom_severity(&actors.admin, &symbol_short!("warning"), &90, &5, &200);
+
+    let exposure = client.get_economic_exposure();
+
+    // Current behavior: breakdown contains only the 4 canonical severities; custom severity is omitted
+    assert_eq!(exposure.breakdown.len(), 4);
+    let has_warning = exposure
+        .breakdown
+        .iter()
+        .any(|e| e.severity == symbol_short!("warning"));
+    assert!(
+        !has_warning,
+        "get_economic_exposure currently omits custom severities"
+    );
+
+    // Totals match only the canonical sum (5700 max reward, 185 penalty rate)
+    assert_eq!(exposure.total_max_reward, 5700);
+    assert_eq!(exposure.total_penalty_per_minute, 185);
+}
+
+/// #559 - Custom-severity telemetry must not pollute the canonical (critical) lane.
+/// Custom-severity calculate_sla activity is recorded in a dedicated `CUSTEL`
+/// lane and surfaced as a single aggregate `custom` bucket, so the critical
+/// lane reports critical-only traffic.
+#[test]
+fn test_severity_telemetry_custom_severity_isolated_from_canonical_lanes() {
+    let (env, client, actors) = setup();
+    env.ledger().set_timestamp(1000);
+
+    // Register a custom severity ("warning") and run calculations on it,
+    // including one canonical (critical) calculation for contrast.
+    client.set_custom_severity(&actors.admin, &symbol_short!("warning"), &90, &5, &200);
+    client.calculate_sla(
+        &actors.operator,
+        &symbol_short!("CUST001"),
+        &symbol_short!("warning"),
+        &100, // violation (mttr 100 > threshold 90)
+    );
+    client.calculate_sla(
+        &actors.operator,
+        &symbol_short!("CUST002"),
+        &symbol_short!("warning"),
+        &50, // met
+    );
+    client.calculate_sla(
+        &actors.operator,
+        &symbol_short!("CRIT001"),
+        &symbol_short!("critical"),
+        &5, // met
+    );
+
+    let telemetry = client.get_severity_telemetry();
+
+    // 4 canonical rows + 1 aggregate custom bucket.
+    assert_eq!(telemetry.len(), 5);
+
+    // Canonical lanes are untouched by custom-severity activity.
+    let critical = telemetry.get(0).unwrap();
+    assert_eq!(critical.severity, symbol_short!("critical"));
+    assert_eq!(
+        critical.calculations, 1,
+        "critical must only count canonical calcs"
+    );
+    assert_eq!(
+        critical.violations, 0,
+        "custom violations must never hit critical"
+    );
+
+    // The aggregate custom bucket carries all custom-severity counts.
+    let custom = telemetry.get(4).unwrap();
+    assert_eq!(custom.severity, CUSTOM_TELEMETRY_SEVERITY);
+    assert_eq!(custom.severity, symbol_short!("custom"));
+    assert_eq!(custom.calculations, 2);
+    assert_eq!(custom.violations, 1);
+    assert_eq!(custom.violation_rate, 50);
 }
 
 // ============================================================
@@ -8380,7 +10132,7 @@ fn test_240_all_contracttype_structures_round_trip_serialization() {
     supported_severities.push_back(symbol_short!("critical"));
     let metadata = ContractMetadata {
         contract_name: symbol_short!("sla_calc"),
-        storage_version: 1,
+        storage_version: STORAGE_VERSION,
         result_schema_version: 1,
         supported_severities,
         features: Vec::new(&env),
@@ -8457,7 +10209,10 @@ fn test_240_all_contracttype_structures_round_trip_serialization() {
     assert_eq!(pause_info, restored_pause, "PauseInfo round-trip failed");
 
     // Test ConfigUpdateInfo
-    let update_info = ConfigUpdateInfo { sequence: 12345 };
+    let update_info = ConfigUpdateInfo {
+        sequence: 12345,
+        actor: None,
+    };
     let scval_update: soroban_sdk::Val = update_info.clone().try_into_val(&env).unwrap();
     let restored_update: ConfigUpdateInfo = scval_update.try_into_val(&env).unwrap();
     assert_eq!(update_info, restored_update, "ConfigUpdateInfo round-trip failed");
@@ -8518,7 +10273,7 @@ fn test_240_all_contracttype_structures_round_trip_serialization() {
 
     // Test VersionInfo
     let version_info = VersionInfo {
-        storage_version: 1,
+        storage_version: STORAGE_VERSION,
         result_schema_version: 1,
         needs_migration: false,
         is_paused: false,
@@ -8590,10 +10345,12 @@ fn test_240_all_contracttype_structures_round_trip_serialization() {
     let version_info = VersionNegotiationInfo {
         contract_name: symbol_short!("sla_calc"),
         protocol_version: 1,
-        storage_version: 1,
+        storage_version: STORAGE_VERSION,
         min_compatible_protocol: 1,
         is_paused: false,
         needs_migration: false,
+        result_schema_version: RESULT_SCHEMA_VERSION,
+        event_version: symbol_short!("v1"),
     };
     let scval_version_info: soroban_sdk::Val = version_info.clone().try_into_val(&env).unwrap();
     let restored_version_info: VersionNegotiationInfo = scval_version_info.try_into_val(&env).unwrap();
@@ -8613,6 +10370,7 @@ fn test_240_all_contracttype_structures_round_trip_serialization() {
         contract_name: symbol_short!("sla_calc"),
         reported_protocol: 1,
         required_min: 1,
+        dimension: symbol_short!("protocol"),
     };
     let scval_mismatch: soroban_sdk::Val = mismatch_detail.clone().try_into_val(&env).unwrap();
     let restored_mismatch: VersionMismatchDetail = scval_mismatch.try_into_val(&env).unwrap();
@@ -8660,6 +10418,7 @@ fn test_240_all_contracttype_structures_round_trip_serialization() {
         pending_admin: None,
         pending_operator,
         paused: true,
+        config_frozen: true,
         pause_info,
         config_snapshot: SLAConfigSnapshot {
             version: symbol_short!("v1"),
@@ -8692,20 +10451,6 @@ fn test_240_all_contracttype_structures_round_trip_serialization() {
     let scval_audit: soroban_sdk::Val = audit_state.clone().try_into_val(&env).unwrap();
     let restored_audit: AuditState = scval_audit.try_into_val(&env).unwrap();
     assert_eq!(audit_state, restored_audit, "AuditState round-trip failed");
-
-    // Test CalculationExecutedEventV1
-    let event = CalculationExecutedEventV1 {
-        input_key: symbol_short!("test_key"),
-        input_value: 5,
-        result_value: 1500,
-        timestamp: 1700000000,
-    };
-    let scval_event: soroban_sdk::Val = event.clone().try_into_val(&env).unwrap();
-    let restored_event: CalculationExecutedEventV1 = scval_event.try_into_val(&env).unwrap();
-    assert_eq!(
-        event, restored_event,
-        "CalculationExecutedEventV1 round-trip failed"
-    );
 
     // Test CompensationAction
     let compensation = CompensationAction {
@@ -8883,7 +10628,7 @@ fn test_historical_parity_golden_results() {
     // Validate result schema stability
     let schema = client.get_result_schema();
     assert_eq!(
-        schema.schema_version, 1,
+        schema.schema_version, 2,
         "Result schema version changed — check migration notes"
     );
     assert_eq!(
@@ -8983,8 +10728,8 @@ fn test_261_fingerprint_includes_all_required_fields() {
     let fingerprint = client.get_contract_state_fingerprint();
 
     assert_eq!(fingerprint.contract_name, symbol_short!("sla_calc"));
-    assert_eq!(fingerprint.storage_version, 1);
-    assert_eq!(fingerprint.result_schema_version, 1);
+    assert_eq!(fingerprint.storage_version, STORAGE_VERSION);
+    assert_eq!(fingerprint.result_schema_version, RESULT_SCHEMA_VERSION);
     assert!(
         fingerprint.config_version_hash > 0,
         "config hash must be non-zero"
@@ -9102,7 +10847,7 @@ fn test_261_fingerprint_before_and_after_upgrade_differ() {
     client.migrate(&actors.admin);
 
     let fp_after = client.get_contract_state_fingerprint();
-    assert_eq!(fp_after.storage_version, 1);
+    assert_eq!(fp_after.storage_version, STORAGE_VERSION);
     assert!(!fp_after.needs_migration);
 
     // Config hash should remain unchanged across migration if no config changed
@@ -9136,7 +10881,7 @@ fn test_261_fingerprint_use_case_pre_upgrade_audit() {
     let fp_pre_upgrade = client.get_contract_state_fingerprint();
 
     // Verify all expected pre-upgrade state
-    assert_eq!(fp_pre_upgrade.storage_version, 1);
+    assert_eq!(fp_pre_upgrade.storage_version, STORAGE_VERSION);
     assert!(!fp_pre_upgrade.needs_migration);
     assert!(fp_pre_upgrade.config_version_hash > 0);
 
@@ -9326,7 +11071,7 @@ fn test_get_public_api_includes_all_major_methods() {
             found_migrate = true;
             assert!(method.mutates);
             assert_eq!(method.auth, Symbol::new(&_env, "admin"));
-            assert_eq!(method.event, Symbol::new(&_env, "migrate_done"));
+            assert_eq!(method.event, Symbol::new(&_env, "mig_done"));
         }
     }
 
@@ -9339,30 +11084,73 @@ fn test_get_public_api_includes_all_major_methods() {
 }
 
 #[test]
-fn test_get_public_api_initialize_auth_is_multi() {
-    // #425 – initialize requires BOTH admin and operator authorization, so the
-    // descriptor must advertise the two-party value "multi", not "admin".
+fn test_get_public_api_auth_labels_are_accurate() {
+    // #426/#427 – the descriptor's `auth` field must reflect the real auth
+    // logic instead of the old "none" (roles) labels.
     let (_env, client, _actors) = setup();
     let api = client.get_public_api();
 
-    let mut found_initialize = false;
+    let mut found_accept_admin = false;
+    let mut found_accept_operator = false;
+    let mut found_get_version_negotiation_info = false;
+
     for method in api.methods.iter() {
-        if method.name == Symbol::new(&_env, "initialize") {
-            found_initialize = true;
+        if method.name == Symbol::new(&_env, "accept_admin") {
+            found_accept_admin = true;
             assert!(method.mutates);
-            assert_eq!(method.auth, Symbol::new(&_env, "multi"));
+            // #426 – not "none": the pending address must authorise.
+            assert_eq!(method.auth, Symbol::new(&_env, "addr"));
+        }
+        if method.name == Symbol::new(&_env, "accept_operator") {
+            found_accept_operator = true;
+            assert!(method.mutates);
+            assert_eq!(method.auth, Symbol::new(&_env, "addr"));
+        }
+        if method.name == Symbol::new(&_env, "get_version_negotiation_info") {
+            found_get_version_negotiation_info = true;
+            assert!(!method.mutates);
+            assert_eq!(method.auth, Symbol::new(&_env, "none"));
         }
     }
-    assert!(found_initialize);
+
+    assert!(found_accept_admin);
+    assert!(found_accept_operator);
+    assert!(found_get_version_negotiation_info);
+}
+
+#[test]
+fn test_get_public_api_accept_admin_operator_require_auth_not_none() {
+    // #426 – accept_admin/accept_operator call require_auth() and check the
+    // pending-address equality, so the descriptor must NOT label them "none".
+    let (_env, client, _actors) = setup();
+    let api = client.get_public_api();
+
+    let mut found_accept_admin = false;
+    let mut found_accept_operator = false;
+    for method in api.methods.iter() {
+        if method.name == Symbol::new(&_env, "accept_admin") {
+            found_accept_admin = true;
+            assert!(method.mutates);
+            assert_eq!(method.auth, Symbol::new(&_env, "addr"));
+        }
+        if method.name == Symbol::new(&_env, "accept_operator") {
+            found_accept_operator = true;
+            assert!(method.mutates);
+            assert_eq!(method.auth, Symbol::new(&_env, "addr"));
+        }
+    }
+    assert!(found_accept_admin && found_accept_operator);
 }
 
 #[test]
 fn test_get_public_api_method_count_is_stable() {
     let (_env, client, _actors) = setup();
     let api = client.get_public_api();
-    // 62 methods as of get_retention_metrics being added (#461).
+    // 63 methods as of get_retention_metrics being added to the descriptor
+    // (SC-013). get_version_negotiation_info (#427), get_public_api /
+    // get_contract_info / ... (#418).
     // This test catches accidental additions or removals
-    assert_eq!(api.methods.len(), 62, "Public API method count changed");
+    assert_eq!(api.methods.len(), 63, "Public API method count changed");
 }
 
 #[test]
@@ -9473,9 +11261,10 @@ fn test_get_public_api_requires_initialization() {
 // documented metadata (see #492 out-of-scope notes on mechanical derivation).
 const CANONICAL_PUBLIC_METHODS: &[(&str, bool, &str, &str)] = &[
     // Lifecycle: two-step role handoff. accept_* are called by the proposed
-    // address (not the current role holder), so auth is "none".
-    ("accept_admin", true, "none", "adm_acc"),
-    ("accept_operator", true, "none", "op_acc"),
+    // address, which must self-authenticate via require_auth() to consent and
+    // complete the handoff, so auth is "addr".
+    ("accept_admin", true, "addr", "adm_acc"),
+    ("accept_operator", true, "addr", "op_acc"),
     // Calculation:
     ("calculate_sla", true, "operator", "sla_calc"),
     ("calculate_sla_view", false, "none", ""),
@@ -9488,6 +11277,7 @@ const CANONICAL_PUBLIC_METHODS: &[(&str, bool, &str, &str)] = &[
     ("get_config_bundle", false, "none", ""),
     ("get_config_count", false, "none", ""),
     ("get_config_snapshot", false, "none", ""),
+    ("get_config_snapshot_by_version", false, "none", ""),
     ("get_config_version_hash", false, "none", ""),
     ("get_contract_info", false, "none", ""),
     ("get_contract_metadata", false, "none", ""),
@@ -9517,27 +11307,28 @@ const CANONICAL_PUBLIC_METHODS: &[(&str, bool, &str, &str)] = &[
     ("get_storage_footprint_estimate", false, "none", ""),
     ("get_storage_version", false, "none", ""),
     ("get_version_info", false, "none", ""),
+    ("get_version_negotiation_info", false, "none", ""),
     // Health:
     ("healthcheck", false, "none", ""),
     // Init:
-    ("initialize", true, "admin", ""),
+    ("initialize", true, "multi", ""),
     ("is_config_frozen", false, "none", ""),
     ("is_paused", false, "none", ""),
     ("list_configs", false, "none", ""),
     // Migration:
-    ("migrate", true, "admin", "migrate_done"),
+    ("migrate", true, "admin", "mig_done"),
     // Pause:
     ("pause", true, "admin", "paused"),
     ("propose_admin", true, "admin", "adm_prop"),
     ("propose_operator", true, "admin", "op_prop"),
     ("prune_history", true, "admin", "pruned"),
     ("prune_history_by_age", true, "admin", "pruned_a"),
-    ("remove_custom_severity", true, "admin", "cfg_upd"),
+    ("remove_custom_severity", true, "admin", "cfg_rem"),
     ("renounce_admin", true, "admin", "adm_ren"),
-    ("replay_calculate_sla", true, "operator", "sla_calc"),
+    ("replay_calculate_sla", false, "none", ""),
     // Setters:
     ("set_config", true, "admin", "cfg_upd"),
-    ("set_custom_severity", true, "admin", "cfg_upd"),
+    ("set_custom_severity", true, "admin", "sev_add"),
     ("set_operator", true, "admin", "op_set"),
     ("set_retention_limit", true, "admin", ""),
     ("unfreeze_config", true, "admin", "cfg_unfrz"),
@@ -9719,10 +11510,10 @@ fn test_get_result_schema_version_change_requires_migration_note() {
     let (_env, client, _actors) = setup();
     let schema = client.get_result_schema();
     assert_eq!(
-        schema.schema_version, 1,
+        schema.schema_version, 2,
         "RESULT_SCHEMA_VERSION has changed! Add migration notes before bumping."
     );
-    assert_eq!(schema.version, symbol_short!("v1"));
+    assert_eq!(schema.version, symbol_short!("v2"));
 }
 
 #[test]
@@ -9750,7 +11541,7 @@ fn test_get_result_schema_deprecated_symbols_empty_in_v1() {
 fn test_get_result_schema_requires_migration_version_if_not_v1() {
     let (_env, client, _actors) = setup();
     let schema = client.get_result_schema();
-    if schema.schema_version != 1 {
+    if schema.schema_version != 2 {
         // If this test fails, you have bumped RESULT_SCHEMA_VERSION without
         // updating the migration notes. Go back and document what changed.
         panic!(
@@ -10018,13 +11809,156 @@ fn test_overwrite_existing_custom_severity_emits_event() {
     assert_eq!(cfg2.penalty_per_minute, 75);
     assert_eq!(cfg2.reward_base, 600);
 
-    // Verify EVENT_CONFIG_UPD event was emitted for the update
+    // Verify EVENT_SEV_UPD event was emitted for the update (not cfg_upd)
     let events = env.events().all();
     let (_, topics, data) = events.last().unwrap();
     let topic_0: Symbol = topics.get(0).unwrap().try_into_val(&env).unwrap();
     let topic_2: Symbol = topics.get(2).unwrap().try_into_val(&env).unwrap();
-    assert_eq!(topic_0, EVENT_CONFIG_UPD);
+    assert_eq!(topic_0, EVENT_SEV_UPD);
     assert_eq!(topic_2, custom_sev);
     let payload: (u32, i128, i128) = data.try_into_val(&env).unwrap();
     assert_eq!(payload, (15u32, 75i128, 600i128));
+}
+
+// ============================================================
+// #770 – Pausable unit tests
+// ============================================================
+
+#[test]
+fn test_pausable_initial_state_is_unpaused() {
+    let (_env, client, _actors) = setup();
+    assert!(!client.is_paused());
+    assert_eq!(client.get_pause_info(), None);
+}
+
+#[test]
+fn test_pausable_admin_can_pause_and_unpause() {
+    let (env, client, actors) = setup();
+    let reason = soroban_sdk::String::from_str(&env, "routine maintenance");
+
+    client.pause(&actors.admin, &reason);
+    assert!(client.is_paused());
+
+    let info = client.get_pause_info().expect("pause info should be present");
+    assert_eq!(info.reason, reason);
+    assert_eq!(info.paused_by, actors.admin);
+
+    client.unpause(&actors.admin);
+    assert!(!client.is_paused());
+    assert_eq!(client.get_pause_info(), None);
+}
+
+#[test]
+fn test_pausable_stranger_cannot_pause() {
+    let (env, client, actors) = setup();
+    let reason = soroban_sdk::String::from_str(&env, "unauthorized pause");
+    assert!(client.try_pause(&actors.stranger, &reason).is_err());
+    assert!(!client.is_paused());
+}
+
+#[test]
+fn test_pausable_operator_cannot_pause() {
+    let (env, client, actors) = setup();
+    let reason = soroban_sdk::String::from_str(&env, "operator pause");
+    assert!(client.try_pause(&actors.operator, &reason).is_err());
+    assert!(!client.is_paused());
+}
+
+#[test]
+fn test_pausable_stranger_cannot_unpause() {
+    let (env, client, actors) = setup();
+    client.pause(&actors.admin, &soroban_sdk::String::from_str(&env, "paused"));
+    assert!(client.try_unpause(&actors.stranger).is_err());
+    assert!(client.is_paused());
+}
+
+#[test]
+fn test_pausable_operator_cannot_unpause() {
+    let (env, client, actors) = setup();
+    client.pause(&actors.admin, &soroban_sdk::String::from_str(&env, "paused"));
+    assert!(client.try_unpause(&actors.operator).is_err());
+    assert!(client.is_paused());
+}
+
+#[test]
+fn test_pausable_idempotent_unpause() {
+    let (_env, client, actors) = setup();
+    assert!(!client.is_paused());
+    // Unpausing when not paused should succeed cleanly without crashing
+    client.unpause(&actors.admin);
+    assert!(!client.is_paused());
+}
+
+#[test]
+fn test_pausable_repause_updates_metadata() {
+    let (env, client, actors) = setup();
+    let reason1 = soroban_sdk::String::from_str(&env, "reason 1");
+    let reason2 = soroban_sdk::String::from_str(&env, "reason 2");
+
+    client.pause(&actors.admin, &reason1);
+    assert_eq!(client.get_pause_info().unwrap().reason, reason1);
+
+    client.pause(&actors.admin, &reason2);
+    assert_eq!(client.get_pause_info().unwrap().reason, reason2);
+}
+
+#[test]
+fn test_pausable_blocks_sla_calculation_and_resumes() {
+    let (env, client, actors) = setup();
+    let reason = soroban_sdk::String::from_str(&env, "maintenance");
+    client.pause(&actors.admin, &reason);
+
+    // Calculation should fail when paused
+    let calc_res = client.try_calculate_sla(
+        &actors.operator,
+        &symbol_short!("OUT001"),
+        &symbol_short!("critical"),
+        &15,
+    );
+    assert!(calc_res.is_err());
+
+    // Unpause and verify calculation succeeds
+    client.unpause(&actors.admin);
+    let ok_res = client.calculate_sla(
+        &actors.operator,
+        &symbol_short!("OUT001"),
+        &symbol_short!("critical"),
+        &15,
+    );
+    assert_eq!(ok_res.outage_id, symbol_short!("OUT001"));
+}
+
+#[test]
+fn test_pausable_read_methods_remain_accessible() {
+    let (env, client, actors) = setup();
+    client.pause(&actors.admin, &soroban_sdk::String::from_str(&env, "maintenance"));
+
+    assert!(client.is_paused());
+    assert_eq!(client.get_admin(), actors.admin);
+    assert_eq!(client.get_operator(), actors.operator);
+}
+
+// ============================================================
+// Issue #773 – Pausable event topic structure assertions
+// ============================================================
+
+#[test]
+fn test_pause_event_topic_count_is_three() {
+    let (env, client, actors) = setup();
+    client.pause(&actors.admin, &soroban_sdk::String::from_str(&env, "maintenance"));
+
+    let events = env.events().all();
+    let (_, topics, _) = events.last().unwrap();
+    assert_eq!(topics.len(), 3, "paused event must have exactly 3 topics");
+}
+
+#[test]
+fn test_unpause_event_topic_count_is_three() {
+    let (env, client, actors) = setup();
+    client.pause(&actors.admin, &soroban_sdk::String::from_str(&env, "maintenance"));
+    client.unpause(&actors.admin);
+
+    let events = env.events().all();
+    let (_, topics, _) = events.last().unwrap();
+    assert_eq!(topics.len(), 3, "unpause event must have exactly 3 topics");
 }

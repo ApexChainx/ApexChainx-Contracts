@@ -70,7 +70,7 @@ impl StabilityScore {
 /// **Maintainer note:** When adding or removing a field from any of these
 /// structs, update the corresponding count here AND bump the relevant
 /// schema version constant.
-pub fn canonical_field_counts() -> [(&'static str, u32); 31] {
+pub fn canonical_field_counts() -> [(&'static str, u32); 32] {
     [
         ("SLAConfig", 3),
         ("SLAResult", 9),
@@ -84,24 +84,25 @@ pub fn canonical_field_counts() -> [(&'static str, u32); 31] {
         ("EconomicExposure", 3),
         ("SeverityTelemetry", 4),
         ("PauseInfo", 3),
-        ("ConfigUpdateInfo", 1),
+        ("ConfigUpdateInfo", 2),
         ("StorageVersionInfo", 3),
         ("FailureCode", 3),
         ("FailureSchema", 2),
         ("HealthcheckResult", 3),
         ("ConfigBundle", 3),
-        ("AuditState", 10),
-        ("ContractInfo", 11),
+        ("AuditState", 11),
+        ("ContractInfo", 12),
         ("HistoryPage", 3),
+        ("RentEstimate", 4),
         ("PublicApiMethod", 4),
         ("PublicApiDescriptor", 3),
         ("SeverityAliasMapping", 4),
         ("ContractStateFingerprint", 8),
-        ("VersionNegotiationInfo", 6),
+        ("VersionNegotiationInfo", 8),
         // NegotiationOutcome is a fieldless enum; the count tracks its
         // variant count instead so a new outcome still trips the guardrail.
         ("NegotiationOutcome", 3),
-        ("VersionMismatchDetail", 3),
+        ("VersionMismatchDetail", 4),
         ("VersionNegotiationResult", 3),
         ("HistoryRetentionMetrics", 6),
         ("CompensationAction", 2),
@@ -117,13 +118,15 @@ pub fn sl_a_error_count() -> u32 {
 /// Returns the list of event name symbols that form the public event ABI.
 /// Backend listeners depend on these names never changing.
 ///
-/// **Maintainer note:** This must cover every event constant declared in
-/// `event_schema.rs`. When a new event name is added there, add it here too.
-pub fn event_name_symbols() -> [&'static str; 20] {
+/// **Maintainer note:** This must cover every event name constant declared in
+/// the crate (both `event_schema.rs` and `lib.rs`, e.g. `EVENT_RET_LIM`). When
+/// a new event name is declared, add it here too.
+pub fn event_name_symbols() -> [&'static str; 26] {
     [
         "sla_calc",
         "set_int",
         "cfg_upd",
+        "cfg_rem",
         "paused",
         "unpause",
         "op_set",
@@ -133,23 +136,32 @@ pub fn event_name_symbols() -> [&'static str; 20] {
         "adm_acc",
         "adm_can",
         "adm_ren",
+        "adm_sup",
+        "adm_xp",
         "op_prop",
         "op_acc",
         "op_can",
+        "op_sup",
+        "op_xp",
         "cfg_frz",
         "cfg_unfrz",
         "stats_sat",
         "dup_input",
-        "migrate_done",
+        "mig_done",
+        "ret_lim",
     ]
 }
 
 /// Returns the storage key namespace symbols.
 /// Changing any of these breaks storage layout and requires migration.
-pub fn storage_key_symbols() -> [&'static str; 17] {
+/// Additions to this set MUST coincide with a `STORAGE_VERSION` bump —
+/// enforced by `storage_key_invariant_tests::`
+/// `test_storage_key_set_pinned_to_version_snapshot_or_newer` (#602).
+pub fn storage_key_symbols() -> [&'static str; 28] {
     [
-        "ADMIN", "OPERATOR", "PADMIN", "POP", "CONFIG", "CUSTCFG", "PAUSED", "PAUSEINF", "STATS", "CALCCNT",
-        "VIOLCNT", "CALCTS", "VIOLTS", "HIST", "VER", "RETLIM", "LCFGUPD",
+        "ADMIN", "OPERATOR", "PADMIN", "POP", "PADMINTS", "POPTS", "CONFIG", "CUSTCFG", "PAUSED", "PAUSEINF",
+        "STATS", "CALCCNT", "VIOLCNT", "CALCTS", "VIOLTS", "HIST", "HISTLEN", "CFGCNT", "VER", "RETLIM",
+        "TPRUNED", "TTOTENT", "LCFGUPD", "LCFGUPDA", "HISTE", "HISTI", "HISTH", "HISTT",
     ]
 }
 
@@ -165,17 +177,17 @@ pub fn assess_stability() -> StabilityScore {
     }
 
     // Check event symbols are at expected count.
-    if event_name_symbols().len() != 20 {
+    if event_name_symbols().len() != 26 {
         return StabilityScore::C;
     }
 
     // Check storage key symbols are at expected count.
-    if storage_key_symbols().len() != 17 {
+    if storage_key_symbols().len() != 28 {
         return StabilityScore::C;
     }
 
     // Check canonical field counts have expected number of entries.
-    if canonical_field_counts().len() != 31 {
+    if canonical_field_counts().len() != 32 {
         return StabilityScore::C;
     }
 
@@ -219,7 +231,7 @@ mod tests {
         );
         assert_eq!(
             contract_info.unwrap().1,
-            11,
+            12,
             "ContractInfo field count changed — bump CONTRACT_INFO_SCHEMA_VERSION"
         );
 
@@ -230,7 +242,7 @@ mod tests {
         );
         assert_eq!(
             audit_state.unwrap().1,
-            10,
+            11,
             "AuditState field count changed — review with backend consumers"
         );
     }
@@ -249,7 +261,7 @@ mod tests {
     fn test_225_event_symbols_are_well_known() {
         // All public event names must be documented and stable.
         let events = event_name_symbols();
-        let expected = 20;
+        let expected = 26;
         assert_eq!(
             events.len(),
             expected,
@@ -266,9 +278,11 @@ mod tests {
 
     #[test]
     fn test_event_name_symbols_matches_event_schema_catalog() {
-        // Guards against event_schema.rs gaining (or losing) an event name
-        // constant without a matching update to event_name_symbols(). If
-        // this fails, sync the two lists.
+        // Guards against the declared event-name constants gaining (or losing)
+        // an entry without a matching update to event_name_symbols(). If this
+        // fails, sync the two lists. EVENT_MIGRATE_DONE and EVENT_RET_LIM are
+        // declared outside the event_schema constant block but are part of the
+        // same distinct event-name ABI, so they are enumerated uniformly here.
         use soroban_sdk::{Env, Symbol};
 
         let env = Env::default();
@@ -276,6 +290,7 @@ mod tests {
             crate::event_schema::EVENT_SLA_CALC,
             crate::event_schema::EVENT_SETTLE_INTENT,
             crate::event_schema::EVENT_CONFIG_UPD,
+            crate::event_schema::EVENT_CONFIG_REM,
             crate::event_schema::EVENT_PAUSED,
             crate::event_schema::EVENT_UNPAUSED,
             crate::event_schema::EVENT_OP_SET,
@@ -285,41 +300,42 @@ mod tests {
             crate::event_schema::EVENT_ADMIN_ACC,
             crate::event_schema::EVENT_ADMIN_CAN,
             crate::event_schema::EVENT_ADMIN_REN,
+            crate::event_schema::EVENT_ADMIN_SUP,
+            crate::event_schema::EVENT_ADMIN_XP,
             crate::event_schema::EVENT_OP_PROP,
             crate::event_schema::EVENT_OP_ACC,
             crate::event_schema::EVENT_OP_CAN,
+            crate::event_schema::EVENT_OP_SUP,
+            crate::event_schema::EVENT_OP_XP,
             crate::event_schema::EVENT_CONFIG_FREEZE,
             crate::event_schema::EVENT_CONFIG_UNFREEZE,
             crate::event_schema::EVENT_STATS_SAT,
             crate::event_schema::EVENT_DUP_INPUT,
+            crate::event_schema::EVENT_MIGRATE_DONE,
+            crate::EVENT_RET_LIM,
         ];
 
         let guardrail = event_name_symbols();
         assert_eq!(
             guardrail.len(),
-            schema_symbols.len() + 1, // + EVENT_MIGRATE_DONE, which is a &str constant
-            "event_name_symbols() length diverged from event_schema.rs's constant count"
+            schema_symbols.len(),
+            "event_name_symbols() length diverged from the declared event-name constants"
         );
 
         for sym in schema_symbols {
             let found = guardrail.iter().any(|name| Symbol::new(&env, name) == sym);
             assert!(
                 found,
-                "event_schema symbol {:?} is missing from event_name_symbols()",
+                "event name symbol {:?} is missing from event_name_symbols()",
                 sym
             );
         }
-
-        assert!(
-            guardrail.contains(&crate::event_schema::EVENT_MIGRATE_DONE),
-            "event_schema::EVENT_MIGRATE_DONE is missing from event_name_symbols()"
-        );
     }
 
     #[test]
     fn test_225_storage_keys_are_distinct() {
         let keys = storage_key_symbols();
-        let expected = 17;
+        let expected = 28;
 
         assert_eq!(
             keys.len(),

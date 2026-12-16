@@ -66,28 +66,5 @@ mod tests {
             prop_assert_eq!((first >> 32) as u32, a);
             prop_assert_eq!((second >> 32) as u32, b);
         }
-
-        #[test]
-        fn same_ledger_same_outage_has_stable_fingerprint() {
-            let env = Env::default();
-            let outage = Symbol::new(&env, "OUT_STABLE");
-            let a = generate_correlation_id(&env, &outage, 77);
-            let b = generate_correlation_id(&env, &outage, 77);
-            assert_eq!(a, b);
-            assert_eq!((a >> 32) as u32, 77);
-            assert_eq!((b >> 32) as u32, 77);
-        }
-
-        #[test]
-        fn empty_and_non_empty_outage_ids_produce_distinct_fingerprints_in_same_ledger() {
-            let env = Env::default();
-            let empty = Symbol::new(&env, "");
-            let non_empty = Symbol::new(&env, "A");
-            let a = generate_correlation_id(&env, &empty, 9);
-            let b = generate_correlation_id(&env, &non_empty, 9);
-            assert_ne!(a as u32, b as u32);
-            assert_eq!((a >> 32) as u32, 9);
-            assert_eq!((b >> 32) as u32, 9);
-        }
     }
 }

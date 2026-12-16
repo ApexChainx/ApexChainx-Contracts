@@ -77,7 +77,7 @@ assert them. Do not add them to `contractSemantics.ts` or the fixture.
 | File | Why it is out of contract |
 |---|---|
 | `governanceEvents.ts` | An in-memory event log with its own kind vocabulary (`admin_proposed`, `governance_locked`, …). The contract emits `adm_prop` / `adm_acc` / `adm_ren` / `op_prop` / `op_acc` / `op_can` / `cfg_frz` / `cfg_unfrz` topics with different names and no `metadata` field. This models a backend's own aggregation, not the chain's events. If it is ever meant to mirror the contract, that is a separate change — and it joins the table above. |
-| `configUpdateMeta.ts` | Tracks an actor and an update counter that the contract does not store. The contract records a *timestamp* only (`config_metadata::record_config_update`). |
+| `configUpdateMeta.ts` | Tracks an actor and an update counter that the contract does not store. Since storage v4 (#671) the contract does persist an actor with the most recent config update (`get_last_config_update().actor`), but it records a *single* last-update metadata slot — not a per-update history with a monotonic counter — and it keys the actor off the authorized admin, not an arbitrary string. The in-memory mirror remains an off-chain convenience. |
 | `aggregateReadHelper.ts` | Bundles several reads into one backend-side snapshot. Its `SeverityConfig` uses `threshold_seconds` / `reward_bps` / `penalty_bps`; the contract's `SLAConfig` uses `threshold_minutes` / `penalty_per_minute` / `reward_base`. Different units, different fields, by design. |
 | `upgradeGuardTests.ts` | A standalone scratch harness, not a mirror. |
 
@@ -150,3 +150,24 @@ just ts-fixtures   # regenerate the contract-derived artefacts
 just ts-parity     # run the parity suite against them
 just ts-check      # both, plus the generated-artefact freshness check CI runs
 ```
+
+## Manifest and type coverage gate (#678)
+
+`npm run check:parity-coverage` reconciles the public method manifest with
+contract entrypoints and `PARITY_METHOD_COVERAGE` in `ts_parity_fixtures.rs`.
+The Rust fixture test also compares that inventory with the runtime descriptor.
+Every method needs exactly one fixture target or an explicit skip explanation.
+The checker verifies fixture targets exist, are nonempty, and invoke the method.
+It reports covered/skipped counts; a skipped method is not parity-tested.
+
+The parity suite recursively scans Rust modules and compares every discovered `#[contracttype]` declaration
+against `ts/parity/contract-types.json`. Adding or changing fields/types/variants
+requires fixture review and an explicit inventory update:
+`npx tsx scripts/check-parity-coverage.ts --write-types`. Review the resulting
+diff alongside the relevant fixture or skip. This inventory is a review gate,
+not automatic generation of semantic tests for arbitrary new methods.
+
+`npm run test:parity`, `just ts-check`, and CI parity include
+these gates. No automatically generated default skip is permitted.
+Commented calls and calls in unrelated tests do not satisfy fixture coverage:
+the invocation must appear in `generate_ts_parity_fixtures` itself.

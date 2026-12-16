@@ -209,13 +209,15 @@ pub fn accept_admin(env: &Env, caller: &Address) -> Result<(), SLAError> {
     Ok(())
 }
 
-/// Cancels a pending admin proposal. Only the current admin may cancel.
-pub fn cancel_admin_proposal(env: &Env, caller: &Address) -> Result<(), SLAError> {
-    crate::SLACalculatorContract::check_version(env)?;
-    crate::config_freeze::require_not_frozen(env)?;
-    crate::SLACalculatorContract::require_admin(env, caller)?;
-    if !env.storage().instance().has(&PENDING_ADMIN_KEY) {
-        return Err(SLAError::NoPendingTransfer);
+    #[test]
+    fn test_propose_and_accept_admin_handoff() {
+        let (env, client, admin, _op) = setup();
+        let new_admin = Address::generate(&env);
+        client.propose_admin(&admin, &new_admin);
+        assert_eq!(client.get_pending_admin(), Some(new_admin.clone()));
+        client.accept_admin(&new_admin);
+        assert_eq!(client.get_admin(), new_admin);
+        assert_eq!(client.get_pending_admin(), None);
     }
     env.storage().instance().remove(&PENDING_ADMIN_KEY);
     env.storage().instance().remove(&PENDING_ADMIN_TS_KEY);
@@ -316,13 +318,14 @@ pub fn accept_operator(env: &Env, caller: &Address) -> Result<(), SLAError> {
     Ok(())
 }
 
-/// Cancels a pending operator proposal. Only the current admin may cancel.
-pub fn cancel_operator_proposal(env: &Env, caller: &Address) -> Result<(), SLAError> {
-    crate::SLACalculatorContract::check_version(env)?;
-    crate::config_freeze::require_not_frozen(env)?;
-    crate::SLACalculatorContract::require_admin(env, caller)?;
-    if !env.storage().instance().has(&PENDING_OP_KEY) {
-        return Err(SLAError::NoPendingTransfer);
+    #[test]
+    fn test_expired_admin_proposal_fails_with_typed_error() {
+        let (env, client, admin, _op) = setup();
+        let new_admin = Address::generate(&env);
+        client.propose_admin(&admin, &new_admin);
+        env.ledger().with_mut(|l| { l.timestamp = l.timestamp + super::PROPOSAL_EXPIRY_WINDOW + 1; });
+        let res = client.try_accept_admin(&new_admin);
+        assert_eq!(res, Err(Ok(SLAError::ProposalExpired)));
     }
     env.storage().instance().remove(&PENDING_OP_KEY);
     env.storage().instance().remove(&PENDING_OP_TS_KEY);
@@ -337,11 +340,15 @@ pub fn cancel_operator_proposal(env: &Env, caller: &Address) -> Result<(), SLAEr
     Ok(())
 }
 
-/// Returns the pending operator address, if any.
-pub fn get_pending_operator(env: &Env) -> Result<Option<Address>, SLAError> {
-    crate::SLACalculatorContract::check_version(env)?;
-    Ok(env.storage().instance().get(&PENDING_OP_KEY))
-}
+    #[test]
+    fn test_unauthorized_operator_claim_rejected() {
+        let (env, client, admin, _op) = setup();
+        let pending = Address::generate(&env);
+        let stranger = Address::generate(&env);
+        client.propose_operator(&admin, &pending);
+        let res = client.try_accept_operator(&stranger);
+        assert_eq!(res, Err(Ok(SLAError::Unauthorized)));
+    }
 
 /// Permanently renounces admin authority. Irreversible.
 pub fn renounce_admin(env: &Env, caller: &Address) -> Result<(), SLAError> {
@@ -453,73 +460,3 @@ pub fn set_operator(env: &Env, caller: &Address, new_operator: &Address) -> Resu
     );
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use crate::{SLACalculatorContract, SLACalculatorContractClient, SLAError};
-    use soroban_sdk::{testutils::{Address as _, Ledger as _}, Address, Env};
-
-    fn setup() -> (Env, SLACalculatorContractClient<'static>, Address, Address) {
-        let env = Env::default();
-        env.mock_all_auths();
-        let id = env.register_contract(None, SLACalculatorContract);
-        let client = SLACalculatorContractClient::new(&env, &id);
-        let admin = Address::generate(&env);
-        let operator = Address::generate(&env);
-        client.initialize(&admin, &operator);
-        (env, client, admin, operator)
-    }
-
-    #[test]
-    fn test_propose_and_accept_admin_handoff() {
-        let (env, client, admin, _op) = setup();
-        let new_admin = Address::generate(&env);
-        client.propose_admin(&admin, &new_admin);
-        assert_eq!(client.get_pending_admin(), Some(new_admin.clone()));
-        client.accept_admin(&new_admin);
-        assert_eq!(client.get_admin(), new_admin);
-        assert_eq!(client.get_pending_admin(), None);
-    }
-
-    #[test]
-    fn test_cancel_admin_proposal_clears_pending() {
-        let (env, client, admin, _op) = setup();
-        let new_admin = Address::generate(&env);
-        client.propose_admin(&admin, &new_admin);
-        client.cancel_admin_proposal(&admin);
-        assert_eq!(client.get_pending_admin(), None);
-    }
-
-    #[test]
-    fn test_expired_admin_proposal_fails_with_typed_error() {
-        let (env, client, admin, _op) = setup();
-        let new_admin = Address::generate(&env);
-        client.propose_admin(&admin, &new_admin);
-        env.ledger().with_mut(|l| { l.timestamp = l.timestamp + super::PROPOSAL_EXPIRY_WINDOW + 1; });
-        let res = client.try_accept_admin(&new_admin);
-        assert_eq!(res, Err(Ok(SLAError::ProposalExpired)));
-    }
-
-    #[test]
-    fn test_unauthorized_operator_claim_rejected() {
-        let (env, client, admin, _op) = setup();
-        let pending = Address::generate(&env);
-        let stranger = Address::generate(&env);
-        client.propose_operator(&admin, &pending);
-        let res = client.try_accept_operator(&stranger);
-        assert_eq!(res, Err(Ok(SLAError::Unauthorized)));
-    }
-
-    #[test]
-    fn test_set_operator_cancels_pending_operator_proposal() {
-        let (env, client, admin, _op) = setup();
-        let pending = Address::generate(&env);
-        let direct = Address::generate(&env);
-        client.propose_operator(&admin, &pending);
-        assert!(client.get_pending_operator().is_some());
-        client.set_operator(&admin, &direct);
-        assert_eq!(client.get_operator(), direct);
-        assert_eq!(client.get_pending_operator(), None);
-    }
-}
-

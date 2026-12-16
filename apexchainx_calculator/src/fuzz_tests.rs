@@ -466,6 +466,17 @@ fn config_check_invariants<'a>(client: &SLACalculatorContractClient<'a>) {
         penalty_at(0) >= penalty_at(1) && penalty_at(1) >= penalty_at(2),
         "cross-severity penalty ordering violated"
     );
+    let threshold_at = |i: u32| snapshot.entries.get(i).unwrap().config.threshold_minutes;
+    assert!(
+        threshold_at(0) <= threshold_at(1)
+            && threshold_at(1) <= threshold_at(2)
+            && threshold_at(2) <= threshold_at(3),
+        "cross-severity threshold ordering violated: critical={} high={} medium={} low={}",
+        threshold_at(0),
+        threshold_at(1),
+        threshold_at(2),
+        threshold_at(3)
+    );
 
     let custom = client.get_custom_config_snapshot();
     for entry in custom.entries.iter() {
@@ -536,5 +547,432 @@ proptest! {
 
         config_apply_ops(&client, &admin, &operator, &bytes);
         config_check_invariants(&client);
+    }
+}
+
+#[cfg(test)]
+mod access_control_fuzz_tests {
+    use crate::{SLACalculatorContract, SLACalculatorContractClient};
+    use soroban_sdk::{symbol_short, testutils::Address as _, Address, Env, String};
+
+    fn setup(env: &Env) -> (Address, Address, SLACalculatorContractClient<'_>) {
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, SLACalculatorContract);
+        let client = SLACalculatorContractClient::new(env, &contract_id);
+        let admin = Address::generate(env);
+        let operator = Address::generate(env);
+        client.initialize(&admin, &operator);
+        (admin, operator, client)
+    }
+
+    #[test]
+    fn many_strangers_never_gain_admin_authority() {
+        let env = Env::default();
+        let (admin, _, client) = setup(&env);
+        for _ in 0..10 {
+            let stranger = Address::generate(&env);
+            assert!(client.try_pause(&stranger, &String::from_str(&env, "x")).is_err());
+            assert!(client
+                .try_set_config(&stranger, &symbol_short!("high"), &30, &50, &500)
+                .is_err());
+            assert!(client.try_migrate(&stranger).is_err());
+        }
+        client.pause(&admin, &String::from_str(&env, "admin still works"));
+    }
+}
+
+// Issue #751 / #760 - the cross-contract safety path is the only outbound
+// call path in the crate, so it gets unit coverage and property-based
+// coverage here.
+//
+// The reentrancy review (docs/UPGRADE_AND_REENTRANCY_REVIEW.md) records
+// that this path is where a future outbound call would have to go through,
+// and that the compensation stack is what makes a failed multi-step
+// workflow reversible. These tests pin both halves: that a call reports the
+// right status, and that the compensation stack tracks the calls that were
+// actually made.
+mod cross_contract_safety_tests {
+    use crate::cross_contract_safety::{
+        requires_rollback, safe_invoke_contract, CrossContractCallStatus, CrossContractSafety,
+        MAX_CALL_DEPTH, MAX_COMPENSATION_DEPTH,
+    };
+    use proptest::prelude::*;
+    use soroban_sdk::{symbol_short, testutils::Address as _, Address, Env, Vec};
+
+    /// Registers an initialized calculator contract and returns its id: the
+    /// simplest contract that can stand in for a downstream escrow.
+    fn target(env: &Env) -> Address {
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, crate::SLACalculatorContract);
+        let client = crate::SLACalculatorContractClient::new(env, &contract_id);
+        let admin = Address::generate(env);
+        let operator = Address::generate(env);
+        client.initialize(&admin, &operator);
+        contract_id
+    }
+
+    // -----------------------------------------------------------------
+    // Unit coverage (#751)
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn an_unreachable_target_is_a_fatal_error() {
+        let env = Env::default();
+        let unknown = Address::generate(&env);
+
+        let result = safe_invoke_contract(&env, &unknown, &symbol_short!("get_admin"), &[]);
+
+        assert_eq!(result.status, CrossContractCallStatus::FatalError);
+    }
+
+    #[test]
+    fn a_reachable_target_succeeds() {
+        let env = Env::default();
+        let contract_id = target(&env);
+
+        let result = safe_invoke_contract(&env, &contract_id, &symbol_short!("get_admin"), &[]);
+
+        assert_eq!(result.status, CrossContractCallStatus::Success);
+    }
+
+    #[test]
+    fn only_fatal_statuses_require_a_rollback() {
+        assert!(requires_rollback(CrossContractCallStatus::FatalError));
+        assert!(requires_rollback(CrossContractCallStatus::DispatchFailed));
+        assert!(!requires_rollback(CrossContractCallStatus::Success));
+        assert!(!requires_rollback(CrossContractCallStatus::RecoverableError));
+        assert!(!requires_rollback(CrossContractCallStatus::Compensated));
+    }
+
+    #[test]
+    fn a_successful_call_registers_one_compensation() {
+        let env = Env::default();
+        let contract_id = target(&env);
+        let mut safety = CrossContractSafety::new(&env);
+
+        let result = safety
+            .call(
+                &env,
+                &contract_id,
+                &symbol_short!("get_admin"),
+                &[],
+                symbol_short!("unlck_fnd"),
+                Vec::new(&env),
+            )
+            .expect("the call should succeed");
+
+        assert_eq!(result.status, CrossContractCallStatus::Success);
+        assert_eq!(safety.depth(), 1);
+        assert!(safety.has_pending());
+    }
+
+    #[test]
+    fn finalizing_clears_the_compensation_stack() {
+        let env = Env::default();
+        let contract_id = target(&env);
+        let mut safety = CrossContractSafety::new(&env);
+
+        safety
+            .call(
+                &env,
+                &contract_id,
+                &symbol_short!("get_admin"),
+                &[],
+                symbol_short!("unlck_fnd"),
+                Vec::new(&env),
+            )
+            .expect("the call should succeed");
+        assert_eq!(safety.depth(), 1);
+
+        safety.finalize(&env);
+        assert_eq!(safety.depth(), 0);
+        assert!(!safety.has_pending());
+    }
+
+    #[test]
+    fn rolling_back_clears_the_compensation_stack() {
+        let env = Env::default();
+        let contract_id = target(&env);
+        let mut safety = CrossContractSafety::new(&env);
+
+        safety
+            .call(
+                &env,
+                &contract_id,
+                &symbol_short!("get_admin"),
+                &[],
+                symbol_short!("unlck_fnd"),
+                Vec::new(&env),
+            )
+            .expect("the call should succeed");
+
+        // The compensation tag names a function the target does not have, so
+        // the compensation itself cannot be applied - the stack must still be
+        // unwound.
+        safety.rollback_all(&env);
+        assert_eq!(safety.depth(), 0);
+        assert!(!safety.has_pending());
+    }
+
+    // -----------------------------------------------------------------
+    // Property coverage (#760)
+    // -----------------------------------------------------------------
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+
+        /// The compensation stack holds exactly one entry per successful
+        /// call, and a rollback empties it again.
+        #[test]
+        fn compensation_depth_tracks_the_number_of_calls(calls in 1u32..8) {
+            let env = Env::default();
+            let contract_id = target(&env);
+            let mut safety = CrossContractSafety::new(&env);
+
+            for _ in 0..calls {
+                safety
+                    .call(
+                        &env,
+                        &contract_id,
+                        &symbol_short!("get_admin"),
+                        &[],
+                        symbol_short!("unlck_fnd"),
+                        Vec::new(&env),
+                    )
+                    .expect("the call should succeed");
+            }
+
+            prop_assert_eq!(safety.depth(), calls);
+            prop_assert!(safety.has_pending());
+
+            safety.rollback_all(&env);
+            prop_assert_eq!(safety.depth(), 0);
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+
+        /// Arbitrary guard lifecycle sequences preserve depth and capacity invariants.
+        #[test]
+        fn guard_lifecycle_sequences_preserve_invariants(operations in prop::collection::vec(any::<u8>(), 0..128)) {
+            let env = Env::default();
+            let contract_id = target(&env);
+            let mut safety = CrossContractSafety::new(&env);
+
+            for operation in operations {
+                let depth_before = safety.depth();
+                match operation % 3 {
+                    0 => {
+                        let result = safety.call(
+                            &env,
+                            &contract_id,
+                            &symbol_short!("get_admin"),
+                            &[],
+                            symbol_short!("unlck_fnd"),
+                            Vec::new(&env),
+                        );
+
+                        if depth_before < MAX_COMPENSATION_DEPTH {
+                            prop_assert_eq!(result.unwrap().status, CrossContractCallStatus::Success);
+                            prop_assert_eq!(safety.depth(), depth_before + 1);
+                        } else {
+                            prop_assert_eq!(result.unwrap_err().status, CrossContractCallStatus::FatalError);
+                            prop_assert_eq!(safety.depth(), depth_before);
+                        }
+                    }
+                    1 => safety.rollback_all(&env),
+                    _ => safety.finalize(&env),
+                }
+
+                let depth = safety.depth();
+                prop_assert!(depth <= MAX_COMPENSATION_DEPTH);
+                prop_assert!(depth <= MAX_CALL_DEPTH);
+                prop_assert_eq!(safety.checked_remaining_capacity(), Some(MAX_CALL_DEPTH - depth));
+                prop_assert_eq!(safety.can_push(), depth < MAX_CALL_DEPTH);
+                prop_assert_eq!(safety.has_pending(), depth > 0);
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        /// The status of a call depends only on whether the target can be
+        /// reached - never on anything the caller passes in.
+        #[test]
+        fn the_status_of_a_call_depends_only_on_reachability(reachable in any::<bool>()) {
+            let env = Env::default();
+            let contract_id = if reachable {
+                target(&env)
+            } else {
+                Address::generate(&env)
+            };
+
+            let result =
+                safe_invoke_contract(&env, &contract_id, &symbol_short!("get_admin"), &[]);
+
+            if reachable {
+                prop_assert_eq!(result.status, CrossContractCallStatus::Success);
+            } else {
+                prop_assert_eq!(result.status, CrossContractCallStatus::FatalError);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pausable state-change fuzz tests (issue #775)
+//
+// Property 1 (reason-length guard): `pause()` must reject any reason whose
+//   UTF-8 byte length exceeds MAX_REASON_LEN (256).  For lengths ≤ 256 the
+//   call must succeed.
+//
+// Property 2 (toggle consistency): After any sequence of pause/unpause
+//   cycles the contract's `is_paused()` value must exactly match the parity
+//   of the last completed operation: odd step count ⟹ paused, even ⟹ not
+//   paused.  A paused contract must always report a non-None `get_pause_info`,
+//   and an unpaused contract must always report None.
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod pausable_fuzz_tests {
+    use crate::{SLACalculatorContract, SLACalculatorContractClient};
+    use proptest::prelude::*;
+    use soroban_sdk::{testutils::Address as _, Address, Env, String as SorobanString};
+
+    /// Stand up a fresh, initialised contract inside the given `Env`.
+    fn setup(env: &Env) -> (Address, SLACalculatorContractClient<'_>) {
+        env.mock_all_auths();
+        let cid = env.register_contract(None, SLACalculatorContract);
+        let client = SLACalculatorContractClient::new(env, &cid);
+        let admin = Address::generate(env);
+        let operator = Address::generate(env);
+        client.initialize(&admin, &operator);
+        (admin, client)
+    }
+
+    // -----------------------------------------------------------------
+    // Property 1: reason-length guard
+    //
+    // We generate reasons of varying length using the ASCII lowercase
+    // alphabet ('a'–'z') so they are always valid UTF-8 and their byte
+    // length equals their character count.  The property under test is:
+    //
+    //   pause(reason) succeeds  ⟺  reason.len() ≤ MAX_REASON_LEN (256)
+    // -----------------------------------------------------------------
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        /// `pause` accepts reasons up to MAX_REASON_LEN bytes and rejects
+        /// anything longer.
+        #[test]
+        fn test_fuzz_pausable_reason_length(
+            // We test lengths from 0 to 300 to cover the boundary both ways.
+            reason_len in 0usize..=300,
+        ) {
+            const MAX_REASON_LEN: usize = 256;
+
+            let env = Env::default();
+            let (admin, client) = setup(&env);
+
+            // Build a plain ASCII reason of exactly `reason_len` bytes.
+            // 'a' (0x61) is safe for every Soroban String implementation.
+            let rust_reason = "a".repeat(reason_len);
+            let reason = SorobanString::from_str(&env, &rust_reason);
+
+            let result = client.try_pause(&admin, &reason);
+
+            if reason_len <= MAX_REASON_LEN {
+                prop_assert!(
+                    result.is_ok(),
+                    "pause should succeed for reason_len={} (≤ MAX_REASON_LEN={}), got {:?}",
+                    reason_len,
+                    MAX_REASON_LEN,
+                    result.err()
+                );
+                // Confirm state is consistent after a successful pause.
+                prop_assert!(client.is_paused(), "is_paused() must be true after pause()");
+                prop_assert!(
+                    client.get_pause_info().is_some(),
+                    "get_pause_info() must be Some after pause()"
+                );
+            } else {
+                prop_assert!(
+                    result.is_err(),
+                    "pause should fail for reason_len={} (> MAX_REASON_LEN={})",
+                    reason_len,
+                    MAX_REASON_LEN
+                );
+                // State must remain unchanged on rejection.
+                prop_assert!(!client.is_paused(), "is_paused() must stay false after rejected pause()");
+                prop_assert!(
+                    client.get_pause_info().is_none(),
+                    "get_pause_info() must remain None after rejected pause()"
+                );
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Property 2: pause/unpause toggle consistency
+    //
+    // We fuzz the number of full pause→unpause cycles (1–16) and verify
+    // that after every individual step:
+    //   • `is_paused()` matches the expected parity (paused on odd steps,
+    //     unpaused on even steps).
+    //   • `get_pause_info()` is Some iff the contract is paused.
+    //
+    // Each cycle uses a distinct outage-safe reason string so the
+    // contract never sees a duplicate reason that could affect state.
+    // -----------------------------------------------------------------
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        /// Repeated pause/unpause cycles keep `is_paused()` and
+        /// `get_pause_info()` in sync with the actual contract state.
+        #[test]
+        fn test_fuzz_pausable_state_toggle(
+            // Number of full (pause + unpause) cycles to execute: 1–16.
+            cycles in 1usize..=16,
+        ) {
+            let env = Env::default();
+            let (admin, client) = setup(&env);
+
+            // Contract starts unpaused.
+            prop_assert!(!client.is_paused());
+            prop_assert!(client.get_pause_info().is_none());
+
+            for cycle in 0..cycles {
+                // --- Pause ---
+                let reason = alloc::format!("fuzz-cycle-{}", cycle);
+                let soroban_reason = SorobanString::from_str(&env, &reason);
+                client.pause(&admin, &soroban_reason);
+
+                prop_assert!(
+                    client.is_paused(),
+                    "is_paused() must be true after pause in cycle {}",
+                    cycle
+                );
+                prop_assert!(
+                    client.get_pause_info().is_some(),
+                    "get_pause_info() must be Some after pause in cycle {}",
+                    cycle
+                );
+
+                // --- Unpause ---
+                client.unpause(&admin);
+
+                prop_assert!(
+                    !client.is_paused(),
+                    "is_paused() must be false after unpause in cycle {}",
+                    cycle
+                );
+                prop_assert!(
+                    client.get_pause_info().is_none(),
+                    "get_pause_info() must be None after unpause in cycle {}",
+                    cycle
+                );
+            }
+        }
     }
 }
