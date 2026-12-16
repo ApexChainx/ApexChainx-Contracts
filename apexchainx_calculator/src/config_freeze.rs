@@ -248,3 +248,23 @@ mod tests {
         assert_eq!(result.mttr_minutes, 30, "freeze must not block calculate_sla");
     }
 }
+
+    #[test]
+    fn test_freeze_unfreeze_idempotent_and_no_double_flip() {
+        let (_env, client, admin, _operator) = setup();
+        client.freeze_config(&admin);
+        client.freeze_config(&admin); // double-freeze should remain frozen (no-op)
+        assert!(client.is_config_frozen());
+        client.unfreeze_config(&admin);
+        client.unfreeze_config(&admin); // double-unfreeze should remain thawed
+        assert!(!client.is_config_frozen());
+    }
+
+    #[test]
+    #[should_panic(expected = "#16")]
+    fn test_remove_custom_severity_blocked_when_frozen() {
+        let (_env, client, admin, _operator) = setup();
+        client.set_custom_severity(&admin, &soroban_sdk::symbol_short!("bronze"), &45, &15, &500);
+        client.freeze_config(&admin);
+        client.remove_custom_severity(&admin, &soroban_sdk::symbol_short!("bronze"));
+    }
