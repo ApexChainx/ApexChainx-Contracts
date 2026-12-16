@@ -25,7 +25,7 @@ use crate::{SLACalculatorContract, SLAError, RESULT_SCHEMA_VERSION, STORAGE_VERS
 
 /// Schema version of the `ContractInfo` struct itself.
 /// Increment when fields are added, removed, or reordered.
-pub const CONTRACT_INFO_SCHEMA_VERSION: u32 = 1;
+pub const CONTRACT_INFO_SCHEMA_VERSION: u32 = 3;
 
 /// #424 – Single source of truth for the advertised feature set.
 ///
@@ -95,6 +95,7 @@ pub fn cargo_pkg_version_symbol(env: &Env) -> Symbol {
 /// | `is_config_frozen` | True when configuration is frozen |
 /// | `supported_severities` | Canonical severity Symbols in canonical order |
 /// | `features` | Feature flags enabled on this contract |
+/// | `max_recalcs_per_outage` | Per-`outage_id` recalculation cap (`MAX_RECALCS_PER_OUTAGE`) |
 #[allow(missing_docs)]
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -121,6 +122,8 @@ pub struct ContractInfo {
     pub supported_severities: Vec<Symbol>,
     /// Feature flags.
     pub features: Vec<Symbol>,
+    /// Per-outage recalculation cap (exposed `MAX_RECALCS_PER_OUTAGE`).
+    pub max_recalcs_per_outage: u32,
 }
 
 /// #191 – Returns the full typed, versioned contract-info object.
@@ -129,14 +132,15 @@ pub struct ContractInfo {
 /// identity, version posture, and feature availability before resuming
 /// operations. The `schema_version` field lets consumers detect when
 /// new fields have been added to `ContractInfo`.
+///
+/// This function intentionally bypasses `check_version()` so backend consumers
+/// can observe `needs_migration == true` pre-migration during startup handshake.
 pub fn get_contract_info(env: &Env) -> Result<ContractInfo, SLAError> {
-    SLACalculatorContract::check_version(env)?;
-
     let stored_version: u32 = env
         .storage()
         .instance()
         .get(&crate::STORAGE_VERSION_KEY)
-        .unwrap_or(0);
+        .ok_or(SLAError::NotInitialized)?;
     let needs_migration = stored_version != STORAGE_VERSION;
     let is_paused: bool = env.storage().instance().get(&crate::PAUSED_KEY).unwrap_or(false);
 
@@ -156,7 +160,7 @@ pub fn get_contract_info(env: &Env) -> Result<ContractInfo, SLAError> {
         contract_name: symbol_short!("sla_calc"),
         // #423 – derived from CARGO_PKG_VERSION, not a hand-maintained literal.
         contract_version: cargo_pkg_version_symbol(env),
-        storage_version: STORAGE_VERSION,
+        storage_version: stored_version,
         result_schema_version: RESULT_SCHEMA_VERSION,
         event_version: crate::event_schema::current_event_version(),
         needs_migration,
@@ -164,6 +168,7 @@ pub fn get_contract_info(env: &Env) -> Result<ContractInfo, SLAError> {
         is_config_frozen,
         supported_severities: severities,
         features,
+        max_recalcs_per_outage: crate::MAX_RECALCS_PER_OUTAGE,
     })
 }
 
@@ -196,10 +201,12 @@ mod tests {
             assert_eq!(info.contract_version, cargo_pkg_version_symbol(&env));
             assert_eq!(info.storage_version, STORAGE_VERSION);
             assert_eq!(info.result_schema_version, RESULT_SCHEMA_VERSION);
-            assert_eq!(info.event_version, symbol_short!("v1"));
+            assert_eq!(info.event_version, crate::event_schema::EVENT_VERSION);
             assert!(!info.needs_migration);
             assert!(!info.is_paused);
             assert!(!info.is_config_frozen);
+            // #596 – the recalc budget is surfaced on the introspection object.
+            assert_eq!(info.max_recalcs_per_outage, crate::MAX_RECALCS_PER_OUTAGE);
         });
     }
 
@@ -221,8 +228,91 @@ mod tests {
             assert_eq!(info.contract_version, cargo_pkg_version_symbol(&env));
             // And it differs from the dotted literal forever, so parity with
             // the package version is enforced (a bump changes this symbol).
-            assert_eq!(info.contract_version, expected_symbol,
-                "contract_version must stay in lockstep with CARGO_PKG_VERSION");
+            assert_eq!(
+                info.contract_version, expected_symbol,
+                "contract_version must stay in lockstep with CARGO_PKG_VERSION"
+            );
+        });
+    }
+
+    /// #497 – The version posture reported by `get_contract_info` must be
+    /// coherent: every field derived from a canonical constant, and the
+    /// event-ABI co-bump invariant enforced.
+    #[test]
+    fn test_contract_info_event_version_tracks_event_schema() {
+        let (env, contract_id, _admin, _operator) = setup();
+        env.as_contract(&contract_id, || {
+            let info = get_contract_info(&env).unwrap();
+            // The advertised event version is the canonical one (no drift).
+            assert_eq!(info.event_version, crate::event_schema::current_event_version());
+            assert_eq!(info.event_version, crate::event_schema::EVENT_VERSION);
+        });
+    }
+
+    #[test]
+    fn test_contract_info_reflects_pause_and_freeze_state() {
+        let (env, contract_id, admin, _operator) = setup();
+        env.as_contract(&contract_id, || {
+            crate::config_freeze::freeze_config(&env);
+            let info = get_contract_info(&env).unwrap();
+            assert!(info.is_config_frozen);
+            assert!(!info.is_paused);
+            crate::metadata::pause(&env, &admin, soroban_sdk::String::from_str(&env, "audit")).unwrap();
+            let info2 = get_contract_info(&env).unwrap();
+            assert!(info2.is_paused);
+        });
+    }
+
+    #[test]
+    fn test_contract_info_reports_needs_migration_on_version_mismatch() {
+        let (env, contract_id, _admin, _operator) = setup();
+        env.as_contract(&contract_id, || {
+            env.storage().instance().set(&crate::STORAGE_VERSION_KEY, &(crate::STORAGE_VERSION - 1));
+            let info = get_contract_info(&env).unwrap();
+            assert!(info.needs_migration);
+            assert_eq!(info.storage_version, crate::STORAGE_VERSION - 1);
+        });
+    }
+
+    /// #497 – Co-bump invariant between the event-ABI generation and the
+    /// storage/result-schema posture (docs/UPGRADE_PLAYBOOK.md § "Version
+    /// posture & co-bump rules").
+    ///
+    /// A breaking event-ABI bump (generation `g`) must be a coordinated
+    /// release: it can never be shipped on an unchanged storage schema or an
+    /// unchanged result schema. Bumping `EVENT_VERSION`/`EVENT_ABI_GENERATION`
+    /// without a matching `STORAGE_VERSION`/`RESULT_SCHEMA_VERSION` bump fails
+    /// this test, so a silent event-ABI change can no longer pass CI under an
+    /// unchanged version story.
+    #[test]
+    fn test_event_abi_cobump_invariant() {
+        let gen = crate::event_schema::EVENT_ABI_GENERATION;
+        let required = crate::event_schema::EVENT_ABI_TO_SCHEMA_VERSION[(gen - 1) as usize];
+        let required_storage = crate::event_schema::EVENT_ABI_TO_STORAGE_VERSION[(gen - 1) as usize];
+        assert!(
+            STORAGE_VERSION >= required_storage,
+            "event ABI generation {} requires STORAGE_VERSION >= {} (got {}): a breaking \
+             event change must be a coordinated storage release (#497)",
+            gen,
+            required_storage,
+            STORAGE_VERSION
+        );
+        assert!(
+            RESULT_SCHEMA_VERSION >= required,
+            "event ABI generation {} requires RESULT_SCHEMA_VERSION >= {} (got {}): a \
+             breaking event change must update the result schema (#497)",
+            gen,
+            required,
+            RESULT_SCHEMA_VERSION
+        );
+
+        // The posture get_contract_info advertises agrees with the same
+        // constants the co-bump rule is evaluated over.
+        let (env, contract_id, _admin, _operator) = setup();
+        env.as_contract(&contract_id, || {
+            let info = get_contract_info(&env).unwrap();
+            assert!(info.storage_version >= required_storage);
+            assert!(info.result_schema_version >= required);
         });
     }
 
@@ -318,13 +408,13 @@ mod tests {
             let info = get_contract_info(&env).unwrap();
             assert!(!info.needs_migration);
 
-            // Corrupt the stored version: get_contract_info must now surface
-            // an explicit VersionMismatch error (the contract reports that it
-            // needs migration instead of returning stale metadata).
+            // Change stored version: get_contract_info returns a ContractInfo
+            // struct with needs_migration: true and the stored storage_version.
             env.storage().instance().set(&crate::STORAGE_VERSION_KEY, &99u32);
 
-            let err = get_contract_info(&env).unwrap_err();
-            assert_eq!(err, crate::SLAError::VersionMismatch);
+            let info_mig = get_contract_info(&env).unwrap();
+            assert!(info_mig.needs_migration);
+            assert_eq!(info_mig.storage_version, 99u32);
         });
     }
 
@@ -335,6 +425,23 @@ mod tests {
             let info1 = get_contract_info(&env).unwrap();
             let info2 = get_contract_info(&env).unwrap();
             assert_eq!(info1, info2);
+        });
+    }
+
+    /// #596 – `MAX_RECALCS_PER_OUTAGE` must be surfaced on `get_contract_info`
+    /// so backend consumers read the recalculation cap from the same object
+    /// that carries the version posture, never from a hand-maintained copy.
+    #[test]
+    fn test_contract_info_exposes_recalc_budget() {
+        let (env, contract_id, _admin, _operator) = setup();
+        env.as_contract(&contract_id, || {
+            let info = get_contract_info(&env).unwrap();
+            // The advertised value is the exported constant, not a literal:
+            // a change to MAX_RECALCS_PER_OUTAGE is picked up here by
+            // construction.
+            assert_eq!(info.max_recalcs_per_outage, crate::MAX_RECALCS_PER_OUTAGE);
+            assert_eq!(info.max_recalcs_per_outage, 16u32);
+            assert_eq!(info.schema_version, CONTRACT_INFO_SCHEMA_VERSION);
         });
     }
 }
