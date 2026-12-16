@@ -311,7 +311,7 @@ mod tests {
         let key = soroban_sdk::symbol_short!("BNDLTST");
         env.as_contract(&client.address, || {
             env.storage().instance().set(&key, &bundle);
-            let decoded: ConfigBundle = env.storage().instance().get(&key).unwrap();
+            let decoded: super::ConfigBundle = env.storage().instance().get(&key).unwrap();
             assert_eq!(decoded, bundle);
         });
     }
@@ -320,12 +320,12 @@ mod tests {
     fn test_config_bundle_stale_cache_hash_triggers_recompose() {
         let (env, client, admin) = setup();
         let fresh = client.get_config_bundle().expect("bundle must be available");
-        let stale = ConfigBundle {
+        let stale = super::ConfigBundle {
             config_version_hash: fresh.config_version_hash.saturating_add(1),
             ..fresh.clone()
         };
         env.as_contract(&client.address, || {
-            env.storage().instance().set(&crate::config_bundle::BUNDLE_CACHE_KEY, &stale);
+            env.storage().instance().set(&super::BUNDLE_CACHE_KEY, &stale);
         });
         // stale cache hash differs from current hash, so getter must recompose.
         let recomposed = client.get_config_bundle().expect("bundle must be available");
