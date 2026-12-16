@@ -303,3 +303,39 @@ mod tests {
         );
     }
 }
+
+    #[test]
+    fn test_config_bundle_contracttype_round_trip_serialization() {
+        let (env, client, _admin) = setup();
+        let bundle = client.get_config_bundle().expect("bundle must be available");
+        let key = soroban_sdk::symbol_short!("BNDLTST");
+        env.as_contract(&client.address, || {
+            env.storage().instance().set(&key, &bundle);
+            let decoded: ConfigBundle = env.storage().instance().get(&key).unwrap();
+            assert_eq!(decoded, bundle);
+        });
+    }
+
+    #[test]
+    fn test_config_bundle_stale_cache_hash_triggers_recompose() {
+        let (env, client, admin) = setup();
+        let fresh = client.get_config_bundle().expect("bundle must be available");
+        let stale = ConfigBundle {
+            config_version_hash: fresh.config_version_hash.saturating_add(1),
+            ..fresh.clone()
+        };
+        env.as_contract(&client.address, || {
+            env.storage().instance().set(&crate::config_bundle::BUNDLE_CACHE_KEY, &stale);
+        });
+        // stale cache hash differs from current hash, so getter must recompose.
+        let recomposed = client.get_config_bundle().expect("bundle must be available");
+        assert_eq!(recomposed.config_version_hash, client.get_config_version_hash());
+        assert_ne!(recomposed.config_version_hash, stale.config_version_hash);
+
+        // after config write + another read, bundle reflects new config.
+        client.set_config(&admin, &soroban_sdk::symbol_short!("medium"), &61, &26, &760);
+        let after_write = client.get_config_bundle().expect("bundle must be available");
+        let medium = after_write.snapshot.entries.get(2).unwrap();
+        assert_eq!(medium.config.threshold_minutes, 61);
+    }
+}
