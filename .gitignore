@@ -42,3 +42,12 @@ node_modules/
 .env
 .env.*
 !.env.example
+
+
+/target/
+**/*.rs.bk
+*.wasm
+# Local validation evidence
+validation-results/
+
+/offchain/readCostMeasurements.json

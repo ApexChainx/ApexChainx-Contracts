@@ -72,7 +72,24 @@ validation parameters:
 
 | Rule | Condition | Error on Violation | Rationale |
 |------|-----------|-------------------|-----------|
-| Penalty severity ordering | `critical.penalty >= high.penalty >= medium.penalty >= low.penalty` | `InvalidPenalty` (code 9) | Maintains logical severity progression — a higher-severity outage must never carry a lower penalty than a lower-severity one |
+| Penalty severity ordering | `critical.penalty >= high.penalty >= medium.penalty` (low is exempt — see below) | `InvalidPenalty` (code 9) | Maintains logical severity progression — a higher-severity outage must never carry a lower penalty than a lower-severity one |
+
+### Penalty ladder & the low-severity exemption (#594)
+
+The ladder above is enforced for the three higher tiers and, on **medium**
+updates, against `low` (`medium.penalty >= low.penalty`). Updating **low**
+itself performs no cross-severity check: because `low`'s per-severity cap (100)
+intentionally exceeds `medium`'s minimum (10), a configuration where
+`low.penalty > medium.penalty` is **reachable and accepted by design**. This is
+a documented tolerance, not a config error:
+
+- Backend implementers consuming `get_config_bundle` must **not** reject or
+  flag a low-above-medium segment; the contract intentionally admits it.
+- Reverting such a segment requires updating `low` to ≤ `medium` first; a
+  later `medium` update enforces `medium.penalty >= low.penalty` and would
+  reject a value below the current `low.penalty`.
+- `low.penalty == medium.penalty` is always allowed (equality does not invert
+  the ladder).
 
 ### Rule Enforcement Order
 
@@ -270,7 +287,7 @@ canonical configuration.
 | Parameter bounds | General + per-severity + cross-parameter + cross-severity | General bounds only (`validate_general_bounds`) |
 | Per-severity limits | `critical` max 60 min, `low` penalty cap 100, etc. | None — only the universal ranges apply |
 | Cross-severity ordering | Enforces penalty progression (critical ≥ high ≥ medium) | Not enforced |
-| Metadata recording | Config version hash, `get_last_config_update` updated | Not tracked in canonical version hash or metadata |
+| Metadata recording | Config version hash, `get_last_config_update` (sequence + actor) updated | `get_last_config_update` (sequence + actor) updated; **not** tracked in the canonical version hash or snapshot |
 
 ### General Bounds Applied
 
@@ -296,8 +313,12 @@ canonical configuration.
 
 - Custom severity entries are stored in a separate `CUSTOM_CONFIG_KEY` map,
   independent of the canonical `CONFIG_KEY` map.
-- They do **not** appear in `get_config_snapshot`, `get_config_version_hash`, or
-  `get_last_config_update` — those APIs reflect canonical severities only.
+- They do **not** appear in `get_config_snapshot` or `get_config_version_hash`
+  — those APIs reflect canonical severities only.
+- Since storage v4 (#671), a `set_custom_severity` call **does** refresh
+  `get_last_config_update` (returning `{ sequence, actor }` for the acting
+  admin), so a forensics query can attribute custom-tier tuning too; it just
+  does not move the canonical config version hash.
 - To inspect registered custom severities, use `get_custom_config_snapshot`.
 - Removing a severity with `remove_custom_severity` clears its entry from the
   map and emits a `cfg_upd` event with zeroed payload.

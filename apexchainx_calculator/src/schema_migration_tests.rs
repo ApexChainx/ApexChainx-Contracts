@@ -225,7 +225,7 @@ mod tests {
     #[test]
     fn test_config_snapshot_schema_field_count_sentinel() {
         use crate::SLAConfigSnapshot;
-        use soroban_sdk::{symbol_short, Env, Vec};
+        use soroban_sdk::{Env, Vec};
 
         let env = Env::default();
         let sample = SLAConfigSnapshot {
@@ -244,5 +244,271 @@ mod tests {
              Update lib.rs::CONFIG_SNAPSHOT_SCHEMA_FIELD_COUNT and \
              CONFIG_SNAPSHOT_SCHEMA_VERSION when adding or removing fields."
         );
+    }
+
+    /// **#671 – v3 → v4 migration: config-update actor attribution is
+    /// backward compatible.** A v3 contract has a recorded config-update
+    /// sequence but no actor key. After `migrate()` the storage version is
+    /// current and the metadata getter still returns the recorded sequence,
+    /// now reporting `actor: None` ("recorded before attribution existed").
+    #[test]
+    fn test_v3_to_v4_migration_preserves_sequence_without_actor() {
+        use crate::{config_metadata, STORAGE_VERSION};
+
+        let env = Env::default();
+        env.mock_all_auths();
+        let cid = env.register_contract(None, SLACalculatorContract);
+        let client = SLACalculatorContractClient::new(&env, &cid);
+        let admin = soroban_sdk::Address::generate(&env);
+        let op = soroban_sdk::Address::generate(&env);
+        client.initialize(&admin, &op);
+
+        // Synthesize the v3 metadata shape: a recorded sequence with no
+        // actor key (v3 contracts never wrote one).
+        env.as_contract(&cid, || {
+            env.storage().instance().set(&crate::STORAGE_VERSION_KEY, &3u32);
+            config_metadata::record_config_update_legacy_sequence(&env, 1234);
+        });
+
+        // Migrate v3 → v4.
+        client.migrate(&admin);
+
+        let post = client.get_migration_state();
+        assert_eq!(post.stored_version, STORAGE_VERSION);
+        assert!(!post.needs_migration);
+
+        // The recorded sequence survives; the actor is reported as None
+        // rather than failing to decode or misattributing a zero address.
+        let recorded = client.get_last_config_update().unwrap();
+        assert_eq!(recorded.sequence, 1234);
+        assert_eq!(
+            recorded.actor, None,
+            "pre-v4 updates must report actor: None, never a fabricated address"
+        );
+    }
+
+    // Multi-arm migration harness and chaining test pattern (#505)
+    // -----------------------------------------------------------------------
+
+    /// **#505 – Multi-arm migration chaining & idempotency test pattern.**
+    ///
+    /// Demonstrates and validates the multi-step migration pattern (`v0 -> v1 -> ...`).
+    /// Verifies that a contract starting at a historical storage version (`v0`)
+    /// advances through all sequential migration arms to reach `STORAGE_VERSION`
+    /// in a single `migrate()` call, and that subsequent calls are idempotent no-ops.
+    #[test]
+    fn test_multi_arm_migration_chaining_and_idempotency() {
+        use crate::STORAGE_VERSION;
+        let env = Env::default();
+        env.mock_all_auths();
+        let cid = env.register_contract(None, SLACalculatorContract);
+        let client = SLACalculatorContractClient::new(&env, &cid);
+        let admin = soroban_sdk::Address::generate(&env);
+        let operator = soroban_sdk::Address::generate(&env);
+        client.initialize(&admin, &operator);
+
+        // 1. Synthesize a v0 contract state by resetting STORAGE_VERSION_KEY to 0.
+        //    The write must run inside a contract call frame, hence as_contract.
+        env.as_contract(&cid, || {
+            env.storage().instance().set(&crate::STORAGE_VERSION_KEY, &0u32);
+        });
+
+        // Verify pre-migration state reports needs_migration = true
+        let mig_state = client.get_migration_state();
+        assert_eq!(mig_state.stored_version, 0);
+        assert_eq!(mig_state.expected_version, STORAGE_VERSION);
+        assert!(mig_state.needs_migration);
+
+        // 2. Invoke migrate() — advances v0 -> v1 (and any subsequent arms sequentially)
+        let result = client.try_migrate(&admin);
+        assert!(result.is_ok(), "migrate() failed on v0 contract state");
+
+        // 3. Verify post-migration state is fully updated to current STORAGE_VERSION
+        let post_state = client.get_migration_state();
+        assert_eq!(post_state.stored_version, STORAGE_VERSION);
+        assert!(!post_state.needs_migration);
+
+        // 4. Idempotency test: calling migrate() again when already current is a safe no-op
+        let retry_result = client.try_migrate(&admin);
+        assert!(
+            retry_result.is_ok(),
+            "second migrate() call must be a safe idempotent no-op"
+        );
+        let retry_state = client.get_migration_state();
+        assert_eq!(retry_state.stored_version, STORAGE_VERSION);
+        assert!(!retry_state.needs_migration);
+    }
+}
+
+#[cfg(test)]
+mod proxy_upgrade_unit_tests {
+    use crate::{SLACalculatorContract, SLACalculatorContractClient};
+    use soroban_sdk::{testutils::Address as _, Address, Env};
+
+    fn setup(env: &Env) -> (Address, Address, SLACalculatorContractClient<'_>) {
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, SLACalculatorContract);
+        let client = SLACalculatorContractClient::new(env, &contract_id);
+        let admin = Address::generate(env);
+        let operator = Address::generate(env);
+        client.initialize(&admin, &operator);
+        (admin, operator, client)
+    }
+
+    #[test]
+    fn stranger_cannot_migrate() {
+        let env = Env::default();
+        let (_, _, client) = setup(&env);
+        let stranger = Address::generate(&env);
+        assert!(client.try_migrate(&stranger).is_err());
+    }
+
+    #[test]
+    fn migrate_is_idempotent_for_the_admin() {
+        let env = Env::default();
+        let (admin, _, client) = setup(&env);
+        client.migrate(&admin);
+        client.migrate(&admin);
+        assert!(!client.get_migration_state().needs_migration);
+    }
+}
+
+#[cfg(test)]
+mod proxy_upgrade_storage_gap_safety_tests {
+    use crate::{SLACalculatorContract, SLACalculatorContractClient, STORAGE_VERSION};
+    use soroban_sdk::{testutils::Address as _, Address, Env, String};
+
+    fn setup(env: &Env) -> (Address, Address, SLACalculatorContractClient<'_>) {
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, SLACalculatorContract);
+        let client = SLACalculatorContractClient::new(env, &contract_id);
+        let admin = Address::generate(env);
+        let operator = Address::generate(env);
+        client.initialize(&admin, &operator);
+        (admin, operator, client)
+    }
+
+    #[test]
+    fn test_storage_key_isolation_prevents_slot_collision() {
+        // In Soroban, storage is key-value based (indexed by Symbols), not positional
+        // EVM slots. This test asserts that upgradeable state variables reside in isolated
+        // key namespaces, preventing slot shifts or collisions without needing Solidity uint256[50] gaps.
+        let env = Env::default();
+        let (admin, operator, client) = setup(&env);
+
+        let initial_admin = client.get_admin();
+        let initial_operator = client.get_operator();
+        assert_eq!(initial_admin, admin);
+        assert_eq!(initial_operator, operator);
+
+        // Run migration
+        client.migrate(&admin);
+
+        // Post-migration state remains completely uncorrupted and intact
+        assert_eq!(client.get_admin(), admin);
+        assert_eq!(client.get_operator(), operator);
+        assert_eq!(client.get_storage_version(), STORAGE_VERSION);
+    }
+
+    #[test]
+    fn test_migration_preserves_pre_existing_keys_across_upgrade() {
+        let env = Env::default();
+        let (admin, _, client) = setup(&env);
+
+        // Set pause state
+        client.pause(&admin, &String::from_str(&env, "pre_upgrade_reason"));
+        assert!(client.is_paused());
+
+        // Perform migration
+        client.migrate(&admin);
+
+        // Pause state and metadata must be preserved across migration
+        assert!(client.is_paused());
+        let info = client.get_pause_info().expect("pause info should persist");
+        assert_eq!(info.reason, String::from_str(&env, "pre_upgrade_reason"));
+    }
+}
+
+#[cfg(test)]
+mod upgrade_flow_integration_tests {
+    // Issue #757 - integration coverage for the flows a reentrancy guard
+    // would have to protect: the storage migration an upgrade runs.
+    //
+    // The migration is the one path in the contract that rewrites state
+    // wholesale, and it is admin-gated, so the cases that matter are the
+    // ones around who may run it and what it does to the state when it
+    // refuses.
+    use crate::{SLACalculatorContract, SLACalculatorContractClient, SLAError, STORAGE_VERSION};
+    use soroban_sdk::{testutils::Address as _, Address, Env};
+
+    fn setup(env: &Env) -> (Address, Address, SLACalculatorContractClient<'_>) {
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, SLACalculatorContract);
+        let client = SLACalculatorContractClient::new(env, &contract_id);
+        let admin = Address::generate(env);
+        let operator = Address::generate(env);
+        client.initialize(&admin, &operator);
+        (admin, contract_id, client)
+    }
+
+    /// A contract whose stored version is newer than the running binary is a
+    /// rollback attempt, not an upgrade: the migration must refuse it.
+    #[test]
+    fn a_version_newer_than_the_binary_is_refused() {
+        let env = Env::default();
+        let (admin, contract_id, client) = setup(&env);
+
+        env.as_contract(&contract_id, || {
+            env.storage()
+                .instance()
+                .set(&crate::STORAGE_VERSION_KEY, &(STORAGE_VERSION + 1));
+        });
+
+        let result = client.try_migrate(&admin);
+        assert!(
+            matches!(result, Err(Ok(SLAError::VersionMismatch))),
+            "migrate() must refuse a stored version newer than the binary"
+        );
+    }
+
+    /// A refused migration must not touch the stored state: the version it
+    /// found is still the version it left behind.
+    #[test]
+    fn a_refused_migration_leaves_the_stored_version_untouched() {
+        let env = Env::default();
+        let (admin, contract_id, client) = setup(&env);
+
+        let future_version = STORAGE_VERSION + 1;
+        env.as_contract(&contract_id, || {
+            env.storage()
+                .instance()
+                .set(&crate::STORAGE_VERSION_KEY, &future_version);
+        });
+
+        assert!(client.try_migrate(&admin).is_err());
+        assert_eq!(client.get_migration_state().stored_version, future_version);
+    }
+
+    /// After a full multi-arm migration the contract is still usable: the
+    /// roles the upgrade was supposed to preserve are intact and the version
+    /// is current.
+    #[test]
+    fn the_contract_is_fully_usable_after_a_multi_arm_migration() {
+        let env = Env::default();
+        let (admin, contract_id, client) = setup(&env);
+
+        // Synthesize a v0 contract state, the way an old deployment looks.
+        env.as_contract(&contract_id, || {
+            env.storage().instance().set(&crate::STORAGE_VERSION_KEY, &0u32);
+        });
+
+        assert!(client.try_migrate(&admin).is_ok());
+        assert_eq!(client.get_migration_state().stored_version, STORAGE_VERSION);
+        assert!(!client.get_migration_state().needs_migration);
+
+        // The roles survived the migration, and an admin-only write still
+        // works on the migrated contract.
+        assert_eq!(client.get_admin(), admin);
+        client.pause(&admin, &soroban_sdk::String::from_str(&env, "post-migration"));
     }
 }

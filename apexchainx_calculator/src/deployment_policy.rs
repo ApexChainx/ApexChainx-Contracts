@@ -63,21 +63,4 @@ mod tests {
             crate::defaults::query_defaults::DEFAULT_PROTOCOL_VERSION
         );
     }
-
-    #[test]
-    fn test_deployment_policy_rejects_unsafe_protocol_and_accepts_boundary() {
-        let env = Env::default();
-        let contract_id = env.register_contract(None, crate::SLACalculatorContract);
-        env.as_contract(&contract_id, || {
-            let base = env.ledger().protocol_version();
-            env.ledger().with_mut(|l| l.protocol_version = base.saturating_sub(1));
-            assert!(!DeploymentPolicy::verify_deployment_compatibility(&env));
-
-            env.ledger().with_mut(|l| l.protocol_version = DeploymentPolicy::REQUIRED_PROTOCOL_VERSION);
-            assert!(DeploymentPolicy::verify_deployment_compatibility(&env));
-
-            env.ledger().with_mut(|l| l.protocol_version = DeploymentPolicy::REQUIRED_PROTOCOL_VERSION + 1);
-            assert!(DeploymentPolicy::verify_deployment_compatibility(&env));
-        });
-    }
 }

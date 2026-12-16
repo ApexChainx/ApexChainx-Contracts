@@ -1,9 +1,10 @@
-//! Two-step admin and operator transfer governance.
-//!
+//! Two-step admin and operator transfer governance.//!
 //! This module implements the two-step handoff pattern for admin and operator
 //! role transfers, plus admin renounce and single-step operator assignment.
 //! All functions require the appropriate role authorization and emit versioned
-//! governance events for backend audit trails.
+//! governance events for backend audit trails. Re-proposing a role while a
+//! proposal is pending replaces the candidate and emits a supersession event
+//! (`adm_sup`/`op_sup`) so the pending-slot history stays reconstructable.
 //!
 //! # Operator Transfer Paths
 //!
@@ -22,6 +23,8 @@
 //! ## Single-step (legacy break-glass)
 //!
 //! Admin calls `set_operator` → emits `op_set` event, operator is set immediately.
+//! If an operator proposal is pending, it is cancelled first (with an `op_can`
+//! event) so the stale handoff can never override the single-step decision. (#569)
 //!
 //! This path does **not** require the new operator's consent or signature. It was
 //! introduced in the #28-era before the two-step handoff (#64) existed and is
@@ -34,28 +37,104 @@
 //! two-step (consent obtained).
 //!
 //! Both paths are gated by `require_not_frozen()` and the admin role check.
+//!
+//! # Operator Transfer Paths
+//!
+//! There are two distinct ways to change the operator role:
+//!
+//! ## Two-step (canonical, preferred)
+//!
+//! 1. Admin calls `propose_operator` → emits `op_prop` event, stores pending operator.
+//! 2. Proposed new operator calls `accept_operator` → emits `op_acc` event, operator is set.
+//!
+//! This is the **recommended** path because it requires the new operator's explicit
+//! consent (`accept_operator` demands `require_auth()` from the proposed address).
+//! The event trail (`op_prop` → `op_acc`) provides a clear audit sequence that
+//! backend consumers can follow.
+//!
+//! ## Single-step (legacy break-glass)
+//!
+//! Admin calls `set_operator` → emits `op_set` event, operator is set immediately.
+//! If an operator proposal is pending, it is cancelled first (with an `op_can`
+//! event) so the stale handoff can never override the single-step decision. (#569)
+//!
+//! This path does **not** require the new operator's consent or signature. It was
+//! introduced in the #28-era before the two-step handoff (#64) existed and is
+//! retained as a break-glass mechanism for emergency operator replacement.
+//!
+//! **Security note:** Because `set_operator` bypasses new-operator consent, a
+//! compromised admin could install an operator silently. Consumers that need to
+//! distinguish consented from non-consented operator changes must check the
+//! event name: `op_set` = single-step (no consent), `op_prop`+`op_acc` =
+//! two-step (consent obtained).
+//!
 
 use soroban_sdk::{Address, Env, Symbol};
 
 use crate::{
-    SLAError, ADMIN_KEY, EVENT_ADMIN_ACC, EVENT_ADMIN_CAN, EVENT_ADMIN_PROP, EVENT_ADMIN_REN, EVENT_OP_ACC,
-    EVENT_OP_CAN, EVENT_OP_PROP, EVENT_OP_SET, EVENT_VERSION, OPERATOR_KEY, PENDING_ADMIN_KEY,
-    PENDING_ADMIN_TS_KEY, PENDING_OP_KEY, PENDING_OP_TS_KEY,
+    SLAError, ADMIN_KEY, EVENT_ADMIN_ACC, EVENT_ADMIN_CAN, EVENT_ADMIN_PROP, EVENT_ADMIN_REN,
+    EVENT_ADMIN_SUP, EVENT_ADMIN_XP, EVENT_OP_ACC, EVENT_OP_CAN, EVENT_OP_PROP, EVENT_OP_SET, EVENT_OP_SUP,
+    EVENT_OP_XP, OPERATOR_KEY, PENDING_ADMIN_KEY, PENDING_ADMIN_TS_KEY, PENDING_OP_KEY, PENDING_OP_TS_KEY,
 };
 
-/// Window (in ledger seconds) after which a pending proposal expires.
-const PROPOSAL_EXPIRY_WINDOW: u64 = 90 * 24 * 60 * 60;
+/// Window (in ledger seconds) after which a pending admin or operator proposal
+/// expires. Both role handoffs share this single named constant (#572) instead
+/// of duplicating magic values per call site, so the expiry semantic is stated
+/// in exactly one place; boundary tests pin the behavior at window ± 1 second.
+pub(crate) const PROPOSAL_EXPIRY_WINDOW: u64 = 90 * 24 * 60 * 60;
 
 /// Requires that the stored proposal is still within its expiry window.
-fn require_proposal_valid(env: &Env, ts_key: Symbol) -> Result<(), SLAError> {
+///
+/// A lapsed proposal emits a failed-call diagnostic and returns ProposalExpired.
+/// Soroban rolls back key removal on error; cancellation or replacement must
+/// clear the pending slot. Repeated failed accepts can repeat the diagnostic.
+fn require_proposal_valid(
+    env: &Env,
+    caller: &Address,
+    pending_key: Symbol,
+    ts_key: Symbol,
+    expiry_event: Symbol,
+) -> Result<(), SLAError> {
     let proposed: u64 = env
         .storage()
         .instance()
         .get(&ts_key)
         .ok_or(SLAError::NoPendingTransfer)?;
     let now = env.ledger().timestamp();
-    if now.saturating_sub(proposed) > PROPOSAL_EXPIRY_WINDOW {
-        return Err(SLAError::ProposalExpired);
+    if now.saturating_sub(proposed) <= PROPOSAL_EXPIRY_WINDOW {
+        return Ok(());
+    }
+    let stale: Option<Address> = env.storage().instance().get(&pending_key);
+    if let Some(stale) = stale {
+        // The `expiry_event` passed in is EVENT_ADMIN_XP for the admin handoff
+        // and EVENT_OP_XP for the operator handoff — the emit-site audit in
+        // event_schema.rs (`test_every_declared_event_has_an_emit_site`) picks
+        // both names up from this publish site.
+        env.events().publish(
+            (
+                expiry_event.clone(),
+                crate::event_schema::event_version(expiry_event),
+                caller.clone(),
+            ),
+            (stale,),
+        );
+    }
+    env.storage().instance().remove(&pending_key);
+    env.storage().instance().remove(&ts_key);
+    Err(SLAError::ProposalExpired)
+}
+
+/// Two-step admin handoff invariant: the proposed admin must be a party
+/// distinct from the existing admin AND distinct from the caller. Both
+/// violations are rejected by this single guard (#571) so the invariant is
+/// stated once and cannot drift across call sites.
+fn require_new_admin_distinct(
+    caller: &Address,
+    current_admin: &Address,
+    new_admin: &Address,
+) -> Result<(), SLAError> {
+    if new_admin == current_admin || new_admin == caller {
+        return Err(SLAError::InvalidInput);
     }
     Ok(())
 }
@@ -65,13 +144,32 @@ fn require_proposal_valid(env: &Env, ts_key: Symbol) -> Result<(), SLAError> {
 pub fn propose_admin(env: &Env, caller: &Address, new_admin: &Address) -> Result<(), SLAError> {
     crate::SLACalculatorContract::check_version(env)?;
     crate::config_freeze::require_not_frozen(env)?;
-    crate::SLACalculatorContract::require_admin(env, caller)?;
+    let current_admin = crate::SLACalculatorContract::require_admin_address(env, caller)?;
+    require_new_admin_distinct(caller, &current_admin, new_admin)?;
+    let superseded: Option<Address> = env.storage().instance().get(&PENDING_ADMIN_KEY);
     env.storage().instance().set(&PENDING_ADMIN_KEY, new_admin);
     env.storage()
         .instance()
         .set(&PENDING_ADMIN_TS_KEY, &env.ledger().timestamp());
+    if let Some(previous) = superseded {
+        // A re-proposal supersedes the pending candidate. Publish the
+        // supersession first so the event stream records the replacement
+        // before the new proposal, letting consumers reconstruct the slot.
+        env.events().publish(
+            (
+                EVENT_ADMIN_SUP,
+                crate::event_schema::event_version(EVENT_ADMIN_SUP),
+                caller.clone(),
+            ),
+            (previous, new_admin.clone()),
+        );
+    }
     env.events().publish(
-        (EVENT_ADMIN_PROP, EVENT_VERSION, caller.clone()),
+        (
+            EVENT_ADMIN_PROP,
+            crate::event_schema::event_version(EVENT_ADMIN_PROP),
+            caller.clone(),
+        ),
         (new_admin.clone(),),
     );
     Ok(())
@@ -87,15 +185,27 @@ pub fn accept_admin(env: &Env, caller: &Address) -> Result<(), SLAError> {
         .instance()
         .get(&PENDING_ADMIN_KEY)
         .ok_or(SLAError::NoPendingTransfer)?;
-    require_proposal_valid(env, PENDING_ADMIN_TS_KEY)?;
+    require_proposal_valid(
+        env,
+        caller,
+        PENDING_ADMIN_KEY,
+        PENDING_ADMIN_TS_KEY,
+        EVENT_ADMIN_XP,
+    )?;
     if *caller != pending {
         return Err(SLAError::Unauthorized);
     }
     env.storage().instance().set(&ADMIN_KEY, caller);
     env.storage().instance().remove(&PENDING_ADMIN_KEY);
     env.storage().instance().remove(&PENDING_ADMIN_TS_KEY);
-    env.events()
-        .publish((EVENT_ADMIN_ACC, EVENT_VERSION, caller.clone()), ());
+    env.events().publish(
+        (
+            EVENT_ADMIN_ACC,
+            crate::event_schema::event_version(EVENT_ADMIN_ACC),
+            caller.clone(),
+        ),
+        (),
+    );
     Ok(())
 }
 
@@ -109,8 +219,14 @@ pub fn cancel_admin_proposal(env: &Env, caller: &Address) -> Result<(), SLAError
     }
     env.storage().instance().remove(&PENDING_ADMIN_KEY);
     env.storage().instance().remove(&PENDING_ADMIN_TS_KEY);
-    env.events()
-        .publish((EVENT_ADMIN_CAN, EVENT_VERSION, caller.clone()), ());
+    env.events().publish(
+        (
+            EVENT_ADMIN_CAN,
+            crate::event_schema::event_version(EVENT_ADMIN_CAN),
+            caller.clone(),
+        ),
+        (),
+    );
     Ok(())
 }
 
@@ -129,17 +245,36 @@ pub fn get_pending_admin(env: &Env) -> Result<Option<Address>, SLAError> {
 /// operator agrees to assume the role.
 ///
 /// Emits an `op_prop` event carrying `(new_operator,)` in the payload.
-/// If a previous proposal exists, it is silently overwritten.
+/// If a previous proposal exists, it is **superseded** rather than silently
+/// overwritten: an `op_sup` event carrying `(superseded_operator,
+/// new_operator)` is published first, then the `op_prop` event follows. This
+/// lets indexers key on `op_sup` so the pending-slot history stays fully
+/// reconstructable. (#570)
 pub fn propose_operator(env: &Env, caller: &Address, new_operator: &Address) -> Result<(), SLAError> {
     crate::SLACalculatorContract::check_version(env)?;
     crate::config_freeze::require_not_frozen(env)?;
     crate::SLACalculatorContract::require_admin(env, caller)?;
+    let superseded: Option<Address> = env.storage().instance().get(&PENDING_OP_KEY);
     env.storage().instance().set(&PENDING_OP_KEY, new_operator);
     env.storage()
         .instance()
         .set(&PENDING_OP_TS_KEY, &env.ledger().timestamp());
+    if let Some(previous) = superseded {
+        env.events().publish(
+            (
+                EVENT_OP_SUP,
+                crate::event_schema::event_version(EVENT_OP_SUP),
+                caller.clone(),
+            ),
+            (previous, new_operator.clone()),
+        );
+    }
     env.events().publish(
-        (EVENT_OP_PROP, EVENT_VERSION, caller.clone()),
+        (
+            EVENT_OP_PROP,
+            crate::event_schema::event_version(EVENT_OP_PROP),
+            caller.clone(),
+        ),
         (new_operator.clone(),),
     );
     Ok(())
@@ -163,15 +298,21 @@ pub fn accept_operator(env: &Env, caller: &Address) -> Result<(), SLAError> {
         .instance()
         .get(&PENDING_OP_KEY)
         .ok_or(SLAError::NoPendingTransfer)?;
-    require_proposal_valid(env, PENDING_OP_TS_KEY)?;
+    require_proposal_valid(env, caller, PENDING_OP_KEY, PENDING_OP_TS_KEY, EVENT_OP_XP)?;
     if *caller != pending {
         return Err(SLAError::Unauthorized);
     }
     env.storage().instance().set(&OPERATOR_KEY, caller);
     env.storage().instance().remove(&PENDING_OP_KEY);
     env.storage().instance().remove(&PENDING_OP_TS_KEY);
-    env.events()
-        .publish((EVENT_OP_ACC, EVENT_VERSION, caller.clone()), ());
+    env.events().publish(
+        (
+            EVENT_OP_ACC,
+            crate::event_schema::event_version(EVENT_OP_ACC),
+            caller.clone(),
+        ),
+        (),
+    );
     Ok(())
 }
 
@@ -185,8 +326,14 @@ pub fn cancel_operator_proposal(env: &Env, caller: &Address) -> Result<(), SLAEr
     }
     env.storage().instance().remove(&PENDING_OP_KEY);
     env.storage().instance().remove(&PENDING_OP_TS_KEY);
-    env.events()
-        .publish((EVENT_OP_CAN, EVENT_VERSION, caller.clone()), ());
+    env.events().publish(
+        (
+            EVENT_OP_CAN,
+            crate::event_schema::event_version(EVENT_OP_CAN),
+            caller.clone(),
+        ),
+        (),
+    );
     Ok(())
 }
 
@@ -210,11 +357,23 @@ pub fn renounce_admin(env: &Env, caller: &Address) -> Result<(), SLAError> {
         // adminless contract must not allow a stale operator handoff to fire.
         env.storage().instance().remove(&PENDING_OP_KEY);
         env.storage().instance().remove(&PENDING_OP_TS_KEY);
-        env.events()
-            .publish((EVENT_OP_CAN, EVENT_VERSION, caller.clone()), ());
+        env.events().publish(
+            (
+                EVENT_OP_CAN,
+                crate::event_schema::event_version(EVENT_OP_CAN),
+                caller.clone(),
+            ),
+            (),
+        );
     }
-    env.events()
-        .publish((EVENT_ADMIN_REN, EVENT_VERSION, caller.clone()), ());
+    env.events().publish(
+        (
+            EVENT_ADMIN_REN,
+            crate::event_schema::event_version(EVENT_ADMIN_REN),
+            caller.clone(),
+        ),
+        (),
+    );
     Ok(())
 }
 
@@ -251,11 +410,14 @@ pub fn renounce_admin(env: &Env, caller: &Address) -> Result<(), SLAError> {
 ///
 /// ## Pending-slot interaction
 ///
-/// This function does **not** clear or interact with any pending operator
-/// proposal (`PENDING_OP_KEY`). If a two-step proposal is pending when
-/// `set_operator` is called, the pending proposal remains in storage and
-/// can still be accepted. Admins should explicitly cancel any pending
-/// proposal before using this path to avoid ambiguity.
+/// A direct assignment **cancels** any pending operator proposal: if
+/// `PENDING_OP_KEY` holds a proposal, `set_operator` clears it (and its
+/// timestamp) before installing the new operator and emits an `op_can`
+/// event so indexers can observe the cancellation. This guarantees a stale
+/// handoff can never override the admin's single-step decision and that the
+/// pending slot is left empty for the next two-step attempt. (#569)
+///
+/// Pending *admin* proposals are unaffected.
 ///
 /// ## Gating
 ///
@@ -266,9 +428,27 @@ pub fn set_operator(env: &Env, caller: &Address, new_operator: &Address) -> Resu
     crate::SLACalculatorContract::check_version(env)?;
     crate::config_freeze::require_not_frozen(env)?;
     crate::SLACalculatorContract::require_admin(env, caller)?;
+    if env.storage().instance().has(&PENDING_OP_KEY) {
+        // A direct assignment invalidates any pending operator proposal so a
+        // stale handoff can never override the admin's single-step decision.
+        env.storage().instance().remove(&PENDING_OP_KEY);
+        env.storage().instance().remove(&PENDING_OP_TS_KEY);
+        env.events().publish(
+            (
+                EVENT_OP_CAN,
+                crate::event_schema::event_version(EVENT_OP_CAN),
+                caller.clone(),
+            ),
+            (),
+        );
+    }
     env.storage().instance().set(&OPERATOR_KEY, new_operator);
     env.events().publish(
-        (EVENT_OP_SET, EVENT_VERSION, caller.clone()),
+        (
+            EVENT_OP_SET,
+            crate::event_schema::event_version(EVENT_OP_SET),
+            caller.clone(),
+        ),
         (new_operator.clone(),),
     );
     Ok(())

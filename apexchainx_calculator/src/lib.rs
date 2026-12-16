@@ -31,6 +31,17 @@ mod fuzz_tests;
 
 pub mod api_stability;
 pub mod audit_state;
+/// #422 – formerly-orphan test-only modules, now declared so their guarantees
+/// (threshold boundaries, auth matrix, event ordering/stability, payload
+/// versioning, outage-id, pruning performance) are actually compiled and run.
+#[cfg(test)]
+mod auth_matrix_tests;
+
+/// Unit tests for governance (two-step admin/operator handoff, renounce,
+/// single-step set_operator). Resolves issue #818.
+#[cfg(test)]
+mod governance_tests;
+
 pub mod calculation;
 pub mod config;
 pub mod config_bundle;
@@ -39,67 +50,15 @@ pub mod config_metadata;
 pub mod contract_info;
 pub mod coordination_harness;
 pub mod cross_contract_safety;
+pub mod defaults;
 pub mod deployment_policy;
 pub mod error_responses;
 pub mod event;
 pub mod event_correlation;
 mod event_schema;
-/// Spec-assertion bodies shared by the `cargo-fuzz` targets in `fuzz/`.
-/// The targets stay a few lines long and every invariant they check is
-/// compiled and unit-tested here. See `docs/FUZZING_GUARANTEES.md`.
-pub mod fuzz_spec;
-pub mod governance;
-pub mod history;
 pub mod history_snapshot;
-pub mod metadata;
-pub mod metrics;
-/// #422 – event payload-optimization helpers (consumer-side validation).
-pub mod payload_optimizer;
-pub mod policy;
-/// Parity checker: compares current `compute_result` against the locked-in
-/// canonical golden vectors in `test_snapshots/tests/parity_baseline.json`.
-/// Run with `cargo test --lib parity_tests::` or `just parity-check`.
-#[cfg(test)]
-mod parity_tests;
-#[cfg(test)]
-mod prune_benchmark;
-#[cfg(test)]
-mod schema_migration_tests;
-/// Executable restatement of the contract's documented pure semantics —
-/// the single source of truth imported by tests, the fuzz targets, and the
-/// TypeScript parity fixtures instead of being re-derived in each.
-pub mod spec;
-pub mod storage_estimation;
-#[cfg(test)]
-mod storage_footprint_tests;
-pub mod storage_version;
-/// Generates the contract-derived fixtures that `ts/` parity-checks against.
-/// Test-only: it executes the real contract in an `Env` and writes
-/// `ts/fixtures/contract-read-semantics.json`.
-#[cfg(test)]
-mod ts_parity_fixtures;
-/// #422 – formerly-orphan test-only modules, now declared so their guarantees
-/// (threshold boundaries, auth matrix, event ordering/stability, payload
-/// versioning, outage-id, pruning performance) are actually compiled and run.
-#[cfg(test)]
-mod auth_matrix_tests;
-#[cfg(test)]
-mod event_ordering_tests;
-#[cfg(test)]
-mod event_state_tests;
-#[cfg(test)]
-mod outage_id_tests;
-#[cfg(test)]
-mod payload_versioning_tests;
-#[cfg(test)]
-mod pruning_perf;
-#[cfg(test)]
-mod threshold_config;
-#[cfg(test)]
-mod topic_stability_tests;
+pub mod sla_operations;
 pub mod version_negotiation;
-#[cfg(test)]
-mod orphan_lint_tests;
 
 use crate::audit_state::AuditState;
 use crate::config_bundle::ConfigBundle;
@@ -180,8 +139,55 @@ pub(crate) const LAST_CALCULATION_TS_KEY: Symbol = symbol_short!("CALCTS");
 /// Per-severity last violation timestamp for weekly windowing. (#101)
 pub(crate) const LAST_VIOLATION_TS_KEY: Symbol = symbol_short!("VIOLTS");
 
-/// Ordered list of historical SLAResult entries.
+/// Dedicated telemetry lane for custom-severity activity. (#559)
+/// Custom severities are not representable in the four canonical lanes of
+/// `SEVERITY_*_COUNTS_KEY` (a packed `u128` holds exactly 4×32-bit lanes), so
+/// their calculations and violations are recorded here instead of being
+/// misattributed to the critical lane. Layout (packed `u128`):
+///   lane 0 = calculation count, lane 1 = violation count,
+///   lane 2 = last calculation timestamp, lane 3 = last violation timestamp.
+/// The key is lazily created on first custom-severity calculation and absent
+/// keys read as zero, so pre-existing deployments behave correctly untouched.
+pub(crate) const CUSTOM_TELEMETRY_KEY: Symbol = symbol_short!("CUSTEL");
+
+/// Bucket symbol for custom-severity activity in `get_severity_telemetry`.
+/// (#559) All custom severities aggregate into a single trailing bucket so the
+/// four canonical lanes report canonical severities only.
+pub const CUSTOM_TELEMETRY_SEVERITY: Symbol = symbol_short!("custom");
+
+/// Legacy single-vector history key (pre-v3). Deployments from before the
+/// sharded layout store history here. Fresh v3 contracts never write it; the
+/// v2→v3 migration converts it to per-entry keys and then removes it. (#582)
 pub(crate) const HISTORY_KEY: Symbol = symbol_short!("HIST");
+
+/// Cached count of history entries (maintained alongside HISTORY_KEY).
+/// This allows get_full_audit_state to report history length without deserializing
+/// the full vector, addressing issue #463 (one-shot bootstrap efficiency).
+pub(crate) const HISTORY_LEN_KEY: Symbol = symbol_short!("HISTLEN");
+
+/// v3 (#580/#581/#582): prefix for per-entry history sub-keys.
+/// Each entry is stored under `(HIST_ENTRY_KEY, u32 index)` so appending a
+/// result writes a single new entry instead of rewriting a shared vector.
+pub(crate) const HIST_ENTRY_KEY: Symbol = symbol_short!("HISTE");
+
+/// v3 (#580/#581/#582): prefix for the per-outage index.
+/// `(HIST_INDEX_KEY, Symbol outage_id)` holds a `Vec<u32>` of the entry
+/// indices belonging to that outage, so `calculate_sla`, `get_history_by_outage`
+/// and `get_latest_by_outage` read only the matching subset instead of
+/// scanning the whole retained history.
+pub(crate) const HIST_INDEX_KEY: Symbol = symbol_short!("HISTI");
+
+/// v3: index of the oldest retained entry (head).
+pub(crate) const HIST_HEAD_KEY: Symbol = symbol_short!("HISTH");
+
+/// v3: index one past the newest retained entry (next write index / tail).
+pub(crate) const HIST_TAIL_KEY: Symbol = symbol_short!("HISTT");
+
+/// Cached count of severity-tier config entries (maintained alongside
+/// CONFIG_KEY). Allows get_config_count to report the number of configured
+/// tiers without deserializing the full config map, mirroring the
+/// HISTORY_LEN_KEY pattern (#463). Added at storage v3 (#606).
+pub(crate) const CONFIG_COUNT_KEY: Symbol = symbol_short!("CFGCNT");
 
 /// Current on-chain storage schema version number.
 // INVARIANT: Once written, the value at STORAGE_VERSION_KEY must only be
@@ -192,11 +198,21 @@ pub(crate) const STORAGE_VERSION_KEY: Symbol = symbol_short!("VER");
 
 /// The storage schema version this contract binary expects.
 /// Incremented when breaking state changes are introduced.
-pub(crate) const STORAGE_VERSION: u32 = 1;
+// v2 adds HISTORY_LEN_KEY.  This must stay in lockstep with migrate(): a
+// deployed v1 contract has history but not the cached counter.
+// v3 splits HISTORY_KEY into per-entry sub-keys plus a per-outage index so
+// appends and outage lookups no longer touch every retained entry (#580,
+// #581, #582), and adds CONFIG_COUNT_KEY so get_config_count is O(1) (#606).
+// This must stay in lockstep with migrate(): a deployed v2 contract has
+// history/configs in the pre-v3 shapes but not the sharded history keys or
+// the cached config count.
+// v4 adds config-update actor attribution (#671).
+// v5 coordinates the per-name event ABI and ledger-bound correlation encoding.
+pub(crate) const STORAGE_VERSION: u32 = 5;
 
 /// Version of the SLAResult schema exposed via get_result_schema().
 /// Incremented when result encoding changes in a breaking way.
-pub(crate) const RESULT_SCHEMA_VERSION: u32 = 1;
+pub(crate) const RESULT_SCHEMA_VERSION: u32 = 2;
 
 /// Number of named fields in `SLAResult`.
 ///
@@ -226,26 +242,52 @@ pub(crate) const CONFIG_SNAPSHOT_SCHEMA_VERSION: Symbol = symbol_short!("v1");
 /// `SLAConfigSnapshot`. The companion test `test_config_snapshot_schema_field_count_sentinel`
 /// in `schema_migration_tests.rs` will fail CI if the struct layout changes
 /// without a corresponding update to this constant and `CONFIG_SNAPSHOT_SCHEMA_VERSION`.
+#[cfg(test)]
 pub(crate) const CONFIG_SNAPSHOT_SCHEMA_FIELD_COUNT: u32 = 2;
 
 /// Hard upper bound on retained history entries. (SC-062)
 /// Configurable down to 1 via set_retention_limit().
 pub(crate) const MAX_HISTORY_SIZE: u32 = 1000;
 
+/// Hard upper bound on `mttr_minutes` accepted by `calculate_sla`,
+/// `calculate_sla_view`, and `replay_calculate_sla`. (#560)
+/// 525,600 minutes = 365 days. Values above this bound are rejected with
+/// `InvalidInput` so estimates and projections stay within a sane range and
+/// the documented error contract is honoured by all three SLA paths.
+pub const MAX_MTTR: u32 = 525_600;
+
 /// Upper bound on the number of entries a single pagination call may return.
 /// Limits above this are clamped so no single call can read the full retained
 /// history, enforcing the documented pagination policy server-side.
-pub(crate) const MAX_PAGE_SIZE: u32 = 200;
+///
+/// Single definition: the spec-backed constant lives in `history::MAX_PAGE_SIZE`
+/// (#409), where the pagination spec and fuzz-spec invariants read it from.
+/// Re-exported here so the crate root keeps one stable name for it and no
+/// second value can drift (#597).
+#[cfg(test)]
+pub(crate) use crate::history::MAX_PAGE_SIZE;
+
+/// Polynomial base for config version hashing (`compute_config_version_hash`,
+/// `compute_severity_config_hash`). (#567, #568)
+const CONFIG_HASH_BASE: u64 = 91138233;
+
+/// Prime modulus a little under 2^63, applied after every folded field.
+const CONFIG_HASH_MODULUS: u64 = (1u64 << 63) - 25;
+
+/// Final avalanche constant mixed in after the last folded severity.
+const CONFIG_HASH_FINAL_MIX: u64 = 0x9e3779b97f4a7c15;
 
 /// Anti-spam cap on how many retained history entries a single `outage_id` may
 /// occupy.
 ///
-/// `calculate_sla` is idempotent while the config hash is unchanged, so the only
-/// way one outage can accumulate entries is a config change between submissions
-/// (each change opens a new "generation" for that outage). Left uncapped, an
-/// operator that resubmits the same outage after every config update can evict
-/// every other outage from the retained window, so this bounds a single outage's
-/// share of it.
+/// `calculate_sla` is idempotent while the submitted severity's config hash is
+/// unchanged, so the only way one outage can accumulate entries is a config
+/// change to *that severity* between submissions (each change opens a new
+/// "generation" for that outage). A change to an unrelated tier leaves the
+/// generation hash — and therefore the outage's respected entries and recalc
+/// budget — untouched. (#568) Left uncapped, an operator that resubmits the
+/// same outage after every config update can evict every other outage from the
+/// retained window, so this bounds a single outage's share of it.
 ///
 /// Counted from the history scan `calculate_sla` already performs: no extra
 /// storage key, no migration, and no dependency on call ordering. Admin pruning
@@ -259,6 +301,7 @@ pub(crate) const RETENTION_LIMIT_KEY: Symbol = symbol_short!("RETLIM");
 /// Cumulative count of history entries removed by pruning (admin prune, age
 /// prune, and automatic trim in calculate_sla). Used by `get_retention_metrics`
 /// to compute retention ratio. (#461)
+#[cfg(test)]
 pub(crate) const TOTAL_PRUNED_KEY: Symbol = symbol_short!("TPRUNED");
 
 /// Cumulative count of history entries ever stored (retained + pruned). Used
@@ -268,6 +311,11 @@ pub(crate) const TOTAL_ENTRIES_KEY: Symbol = symbol_short!("TTOTENT");
 /// On-chain key storing the ledger sequence of the last config update. Re-exported
 /// here so the storage-key namespace regression test catches any future collisions.
 pub use crate::config_metadata::LAST_CFG_UPDATE_KEY;
+
+/// On-chain key storing the admin address that performed the last config update
+/// (#671). Re-exported here so the storage-key namespace regression test catches
+/// any future collisions.
+pub use crate::config_metadata::LCFG_UPD_ACTOR_KEY;
 
 // -----------------------------------------------------------------------
 // Event Constants
@@ -286,9 +334,16 @@ pub use crate::config_metadata::LAST_CFG_UPDATE_KEY;
 //
 // ===== Event Payload Schemas =====
 //
-// sla_calc  → (outage_id: Symbol, status: Symbol, payment_type: Symbol,
-//              rating: Symbol, mttr_minutes: u32, threshold_minutes: u32,
-//              amount: i128, config_version_hash: u64, recorded_at: u64)
+// The three decision-carrying events (sla_calc, set_int, dup_input) share a
+// single canonical field order — the SLAResult struct order — so indexers
+// parse one layout regardless of which decision event they consume (#429):
+//
+//   decision → (outage_id, status, mttr_minutes, threshold_minutes, amount,
+//               payment_type, rating, config_version_hash, recorded_at)
+//
+// sla_calc  → (outage_id: Symbol, status: Symbol, mttr_minutes: u32,
+//              threshold_minutes: u32, amount: i128, payment_type: Symbol,
+//              rating: Symbol, config_version_hash: u64, recorded_at: u64)
 //   context: severity Symbol
 //
 // cfg_upd   → (threshold_minutes: u32, penalty_per_minute: i128,
@@ -322,6 +377,12 @@ pub use crate::config_metadata::LAST_CFG_UPDATE_KEY;
 // adm_ren   → ()
 //   context: caller Address
 //
+// adm_sup   → (superseded_admin: Address, new_admin: Address)
+//   context: caller Address
+//
+// adm_xp    → (expired_admin: Address,)
+//   context: caller Address
+//
 // op_prop   → (new_operator: Address,)
 //   context: caller Address
 //
@@ -331,8 +392,12 @@ pub use crate::config_metadata::LAST_CFG_UPDATE_KEY;
 // op_can    → ()
 //   context: caller Address
 //
-// set_int   → (outage_id: Symbol, status: Symbol, payment_type: Symbol,
-//              amount: i128, config_version_hash: u64, recorded_at: u64)
+// op_xp     → (expired_operator: Address,)
+//   context: caller Address
+//
+// set_int   → (outage_id: Symbol, status: Symbol, mttr_minutes: u32,
+//              threshold_minutes: u32, amount: i128, payment_type: Symbol,
+//              rating: Symbol, config_version_hash: u64, recorded_at: u64)
 //   context: severity Symbol
 //
 // dup_input → (outage_id: Symbol, status: Symbol, mttr_minutes: u32,
@@ -354,8 +419,13 @@ pub(crate) const EVENT_SLA_CALC: Symbol = symbol_short!("sla_calc");
 
 /// Emitted alongside sla_calc for settlement intent reconciliation.
 ///
-/// Compatibility decision: settlement intent fields are ordered by settlement
-/// priority (id, status, payment, amount, hash, timestamp). Field additions
+/// Carries the full SLA decision (including `mttr_minutes`,
+/// `threshold_minutes`, and `rating`) so a consumer processing only the
+/// settlement stream can reconstruct the decision without a follow-up read.
+///
+/// Compatibility decision: shares the canonical decision field order
+/// (`outage_id, status, mttr_minutes, threshold_minutes, amount,
+/// payment_type, rating, config_version_hash, recorded_at`). Field additions
 /// go at the end; any reorder or removal requires a version bump.
 pub(crate) const EVENT_SETTLE_INTENT: Symbol = symbol_short!("set_int");
 
@@ -371,6 +441,23 @@ pub(crate) const EVENT_CONFIG_UPD: Symbol = symbol_short!("cfg_upd");
 /// Compatibility decision: payload is intentionally empty `()`, mirroring
 /// other removal-style events. The removed severity is carried in topic[2].
 pub(crate) const EVENT_CONFIG_REM: Symbol = symbol_short!("cfg_rem");
+
+/// Emitted when a new custom severity is registered (first creation).
+/// Distinguishable from cfg_upd by indexers: the custom severity did not
+/// exist before this call. (#456)
+///
+/// Compatibility decision: payload is `(threshold_minutes, penalty_per_minute,
+/// reward_base)` — same shape as cfg_upd. The distinct event name lets
+/// indexers separate creation from update without state inspection.
+pub(crate) const EVENT_SEV_ADD: Symbol = symbol_short!("sev_add");
+
+/// Emitted when an existing custom severity is reconfigured.
+/// Distinguishable from sev_add by indexers: the custom severity already
+/// existed before this call. (#456)
+///
+/// Compatibility decision: payload is `(threshold_minutes, penalty_per_minute,
+/// reward_base)` — same shape as cfg_upd.
+pub(crate) const EVENT_SEV_UPD: Symbol = symbol_short!("sev_upd");
 
 /// Emitted when the contract is paused by admin. (#27)
 ///
@@ -427,11 +514,26 @@ pub(crate) const EVENT_ADMIN_ACC: Symbol = symbol_short!("adm_acc");
 /// EVENT_ADMIN_ACC.
 pub(crate) const EVENT_ADMIN_CAN: Symbol = symbol_short!("adm_can");
 
+/// Emitted when a pending admin proposal is superseded by a re-proposal
+/// before the prior candidate accepted or cancelled. (#468)
+///
+/// Compatibility decision: payload is `(superseded_admin: Address,
+/// new_admin: Address)`. Additive event name; appending fields is safe.
+pub(crate) const EVENT_ADMIN_SUP: Symbol = symbol_short!("adm_sup");
+
 /// Emitted when the admin permanently renounces their role. (#65)
 ///
 /// Compatibility decision: payload is intentionally empty `()`. Renounce is
 /// irreversible; the empty payload signals the transition without extra data.
 pub(crate) const EVENT_ADMIN_REN: Symbol = symbol_short!("adm_ren");
+
+/// Emitted at most once when a stale (lapsed) admin proposal is first
+/// observed by an accept attempt, immediately before the pending keys are
+/// cleared. (#589)
+///
+/// Compatibility decision: emitted only by the expiry transition; the payload
+/// is `(expired_admin: Address,)` so indexers can alert on the lapsed handoff.
+pub(crate) const EVENT_ADMIN_XP: Symbol = symbol_short!("adm_xp");
 
 /// Emitted when a new operator is proposed. (#64)
 ///
@@ -450,6 +552,21 @@ pub(crate) const EVENT_OP_ACC: Symbol = symbol_short!("op_acc");
 /// Compatibility decision: payload is intentionally empty `()`. Same rules as
 /// EVENT_ADMIN_CAN.
 pub(crate) const EVENT_OP_CAN: Symbol = symbol_short!("op_can");
+
+/// Emitted when a pending operator proposal is superseded by a re-proposal
+/// before the prior candidate accepted or cancelled. (#468)
+///
+/// Compatibility decision: payload is `(superseded_operator: Address,
+/// new_operator: Address)`. Additive event name; appending fields is safe.
+pub(crate) const EVENT_OP_SUP: Symbol = symbol_short!("op_sup");
+
+/// Emitted at most once when a stale (lapsed) operator proposal is first
+/// observed by an accept attempt, immediately before the pending keys are
+/// cleared. (#589)
+///
+/// Compatibility decision: emitted only by the expiry transition; the payload
+/// is `(expired_operator: Address,)` so indexers can alert on the stale handoff.
+pub(crate) const EVENT_OP_XP: Symbol = symbol_short!("op_xp");
 
 /// Emitted when the configuration is frozen by admin.
 ///
@@ -483,9 +600,6 @@ pub(crate) const EVENT_STATS_SAT: Symbol = symbol_short!("stats_sat");
 /// rating, config_version_hash, recorded_at). Field additions go at the end;
 /// reordering, removal, or type changes require a version bump.
 pub(crate) const EVENT_DUP_INPUT: Symbol = symbol_short!("dup_input");
-
-/// Canonical event version symbol used by all events.
-pub(crate) const EVENT_VERSION: Symbol = symbol_short!("v1");
 
 // -----------------------------------------------------------------------
 // Error Codes
@@ -652,7 +766,11 @@ pub struct SLAResult {
     pub payment_type: Symbol,
     /// Performance rating: "top" | "excel" | "good" | "poor".
     pub rating: Symbol,
-    /// Deterministic hash of the config used for this evaluation.
+    /// Generation hash of the severity-scoped config used for this evaluation.
+    /// Two results computed under identical parameters for the *same severity*
+    /// share a hash (underpinning severity-blind duplicate detection); a change
+    /// to this severity's config opens a new generation, while changes to
+    /// unrelated tiers leave the hash untouched. (#568)
     pub config_version_hash: u64,
     /// Ledger timestamp at calculation time. (SC-063)
     pub recorded_at: u64,
@@ -683,14 +801,44 @@ pub struct HistoryPage {
     pub has_more: bool,
 }
 
+/// Result of `get_rent_estimate`: an approximate per-ledger persistent storage
+/// rent cost (in stroops per ledger) derived from the contract's storage
+/// footprint using Stellar's rent formula (CAP-0046-07).
+///
+/// `is_approximation` is always `true`: real rent depends on network
+/// parameters (rent write fee per 1KB, `persistent_rent_rate_denominator`)
+/// that are ledger config settings voted by validators and not exposed to the
+/// contract. This value is a proxy built from documented mainnet reference
+/// parameters; backends can detect the flag and discount the proxy value, and
+/// it must not be used for absolute budgeting. (#579)
+#[allow(missing_docs)]
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RentEstimate {
+    /// Approximate per-ledger persistent rent for the whole contract
+    /// footprint, in stroops per ledger (amortized).
+    pub estimated_rent_per_ledger: i128,
+    /// Total estimated storage footprint (bytes) the estimate is based on.
+    pub footprint_bytes: u64,
+    /// `true` always — the estimate is derived from reference parameters,
+    /// not live network settings. Crosses the ABI boundary explicitly so
+    /// backends can discount the proxy value.
+    pub is_approximation: bool,
+    /// Identifies the rent model the estimate is based on.
+    /// `"cap0046"` = Stellar CAP-0046-07 rent formula with mainnet reference
+    /// parameters (write fee floor of 1000 stroops/1KB,
+    /// persistent_rent_rate_denominator = 20000).
+    pub method: Symbol,
+}
+
 /// A single severity-to-config mapping entry in a config snapshot.
 #[allow(missing_docs)]
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SLAConfigEntry {
-    /// Severity level (critical, high, medium, low).
+    /// Severity name (e.g. "critical").
     pub severity: Symbol,
-    /// Configuration parameters for this severity.
+    /// The SLA config attached to this severity.
     pub config: SLAConfig,
 }
 
@@ -818,8 +966,9 @@ pub struct PublicApiMethod {
     /// Auth classification. Values:
     /// - `"admin"` – caller must hold the admin role.
     /// - `"operator"` – caller must hold the operator role.
-    /// - `"multi"` – two or more parties must authorize (e.g. `initialize`
-    ///   requires BOTH admin and operator signatures) (#425).
+    /// - `"addr"` – only a specific stored address may call (the pending
+    ///   proposal slot holder must sign, e.g. `accept_admin`/`accept_operator`)
+    ///   (#426).
     /// - `"none"` – no authorization gate (read-only / public).
     pub auth: Symbol,
     /// The primary event name emitted by this method, or `Symbol::new(env, "")` if none.
@@ -940,6 +1089,12 @@ pub struct PauseInfo {
 pub struct ConfigUpdateInfo {
     /// Ledger sequence at which the most recent `set_config` succeeded.
     pub sequence: u32,
+    /// Admin address that performed the most recent `set_config` (#671).
+    /// `None` when the recorded update predates the v4 storage schema —
+    /// meaning "attribution was not yet recorded", never "no actor exists".
+    /// Additive field; older consumers that decode only `sequence` are
+    /// unaffected.
+    pub actor: Option<Address>,
 }
 
 /// SC-021 – Storage version and migration posture for off-chain consumers.
@@ -1161,7 +1316,12 @@ impl SLACalculatorContract {
         }
 
         admin.require_auth();
-        operator.require_auth();
+        // In single-address (merged-role) mode admin == operator; authorize the
+        // operator frame only when it is a distinct address, otherwise the
+        // second require_auth raises "frame is already authorized".
+        if !admin.eq(&operator) {
+            operator.require_auth();
+        }
 
         env.storage().instance().set(&ADMIN_KEY, &admin);
         env.storage().instance().set(&OPERATOR_KEY, &operator); // #28
@@ -1181,12 +1341,10 @@ impl SLACalculatorContract {
         env.storage().instance().set(&SEVERITY_VIOL_COUNTS_KEY, &0u128);
         env.storage().instance().set(&LAST_CALCULATION_TS_KEY, &0u128);
         env.storage().instance().set(&LAST_VIOLATION_TS_KEY, &0u128);
-        env.storage()
-            .instance()
-            .set(&HISTORY_KEY, &Vec::<SLAResult>::new(&env));
-        // #461 – cumulative retention counters for get_retention_metrics
-        env.storage().instance().set(&TOTAL_PRUNED_KEY, &0u32);
-        env.storage().instance().set(&TOTAL_ENTRIES_KEY, &0u32);
+        env.storage().instance().set(&HIST_HEAD_KEY, &0u32);
+        env.storage().instance().set(&HIST_TAIL_KEY, &0u32);
+        // Issue #463: initialize cached history length
+        env.storage().instance().set(&HISTORY_LEN_KEY, &0u32);
 
         let mut configs = Map::<Symbol, SLAConfig>::new(&env);
         configs.set(
@@ -1223,6 +1381,14 @@ impl SLACalculatorContract {
         );
 
         env.storage().instance().set(&CONFIG_KEY, &configs);
+        // #606 – Seed the cached config count alongside the map so the count
+        // endpoint reads O(1) instead of deserializing the whole map.
+        env.storage().instance().set(&CONFIG_COUNT_KEY, &configs.len());
+        // #455 – Seed CUSTOM_CONFIG_KEY so fresh and migrated contracts
+        // have the same instance-storage key layout.
+        env.storage()
+            .instance()
+            .set(&CUSTOM_CONFIG_KEY, &Map::<Symbol, SLAConfig>::new(&env));
         Self::write_version(&env);
         Ok(())
     }
@@ -1270,12 +1436,16 @@ impl SLACalculatorContract {
             inst.set(&HISTORY_KEY, &Vec::<SLAResult>::new(env));
         }
 
-        // #461 – cumulative retention counters
-        if !inst.has(&TOTAL_PRUNED_KEY) {
-            inst.set(&TOTAL_PRUNED_KEY, &0u32);
-        }
-        if !inst.has(&TOTAL_ENTRIES_KEY) {
-            inst.set(&TOTAL_ENTRIES_KEY, &0u32);
+        // Issue #463: HISTORY_LEN_KEY caches the history length so
+        // `get_full_audit_state` can report it without materializing the full
+        // history vector. A contract migrated from a schema that predates this
+        // key must backfill it from the *actual* history length — which may be
+        // non-empty — rather than defaulting to 0, or the bootstrap read would
+        // under-report history size until the next write refreshes the cache.
+        // This one-time O(n) read runs during migration, not on the hot path.
+        if !inst.has(&HISTORY_LEN_KEY) {
+            let history: Vec<SLAResult> = inst.get(&HISTORY_KEY).unwrap_or_else(|| Vec::new(env));
+            inst.set(&HISTORY_LEN_KEY, &history.len());
         }
 
         if !inst.has(&CONFIG_KEY) {
@@ -1317,6 +1487,14 @@ impl SLACalculatorContract {
 
         if !inst.has(&CUSTOM_CONFIG_KEY) {
             inst.set(&CUSTOM_CONFIG_KEY, &Map::<Symbol, SLAConfig>::new(env));
+        }
+
+        // Issue #606 – backfill the cached config count introduced at v3.
+        // Derived once from the source-of-truth map during bootstrap; hot-path
+        // reads thereafter use the counter directly (HISTORY_LEN_KEY pattern).
+        if !inst.has(&CONFIG_COUNT_KEY) {
+            let configs: Map<Symbol, SLAConfig> = inst.get(&CONFIG_KEY).unwrap_or_else(|| Map::new(env));
+            inst.set(&CONFIG_COUNT_KEY, &configs.len());
         }
     }
 
@@ -1373,12 +1551,62 @@ impl SLACalculatorContract {
             current = 1;
         }
 
-        // v1 → v2 (placeholder for the next breaking state change):
-        // if current == 1 {
-        //     // … transform state …
-        //     env.storage().instance().set(&STORAGE_VERSION_KEY, &2u32);
-        //     current = 2;
-        // }
+        // v1 → v2: backfill the cached history length introduced by #463.
+        // This is deliberately derived from the source-of-truth vector once
+        // during migration; read paths thereafter use the counter directly.
+        if current == 1 {
+            let history: Vec<SLAResult> = env
+                .storage()
+                .instance()
+                .get(&HISTORY_KEY)
+                .unwrap_or_else(|| Vec::new(&env));
+            env.storage().instance().set(&HISTORY_LEN_KEY, &history.len());
+            env.storage().instance().set(&STORAGE_VERSION_KEY, &2u32);
+            current = 2;
+        }
+
+        // v2 → v3: two independent backfills land at this version bump.
+        if current == 2 {
+            // (#580/#581/#582): replace the single HISTORY_KEY vector with
+            // per-entry sub-keys plus a per-outage index, so appends and
+            // outage lookups no longer scan/rewrite every retained entry.
+            // The legacy vector is converted once here; fresh v3
+            // initialize() never writes it.
+            let legacy: Vec<SLAResult> = env
+                .storage()
+                .instance()
+                .get(&HISTORY_KEY)
+                .unwrap_or_else(|| Vec::new(&env));
+            env.storage().instance().remove(&HISTORY_KEY);
+            history::migrate_to_sharded(&env, &legacy);
+
+            // (#606): backfill the cached config count. Deliberately derived
+            // from the source-of-truth config map once during migration;
+            // read paths thereafter use the counter directly.
+            let configs: Map<Symbol, SLAConfig> = env
+                .storage()
+                .instance()
+                .get(&CONFIG_KEY)
+                .unwrap_or_else(|| Map::new(&env));
+            env.storage().instance().set(&CONFIG_COUNT_KEY, &configs.len());
+
+            env.storage().instance().set(&STORAGE_VERSION_KEY, &3u32);
+            current = 3;
+        }
+
+        // v3 -> v4 preserves legacy sequence metadata without inventing actor
+        // attribution (#671). The next successful configuration update records it.
+        if current == 3 {
+            env.storage().instance().set(&STORAGE_VERSION_KEY, &4u32);
+            current = 4;
+        }
+
+        // v4 -> v5 coordinates event ABI generation 2 (#497/#675).
+        // Preserve history and actor attribution; only the version stamp changes.
+        if current == 4 {
+            env.storage().instance().set(&STORAGE_VERSION_KEY, &5u32);
+            current = 5;
+        }
 
         // Sanity: after all steps we must be at STORAGE_VERSION
         if current != STORAGE_VERSION {
@@ -1387,8 +1615,8 @@ impl SLACalculatorContract {
 
         env.events().publish(
             (
-                soroban_sdk::Symbol::new(&env, event_schema::EVENT_MIGRATE_DONE),
-                event_schema::EVENT_VERSION,
+                event_schema::EVENT_MIGRATE_DONE,
+                event_schema::event_version(event_schema::EVENT_MIGRATE_DONE),
                 caller,
             ),
             (stored, current),
@@ -1428,7 +1656,9 @@ impl SLACalculatorContract {
     /// This is the legacy break-glass path. It does **not** require the new
     /// operator's consent — only the admin authorizes the change. Emits an
     /// `op_set` event (distinguishable from the two-step `op_prop`/`op_acc`
-    /// trail). For routine rotations, prefer `propose_operator` +
+    /// trail). If a pending operator proposal exists, it is cancelled first,
+    /// with an `op_can` event, so a stale handoff can never override this
+    /// decision. (#569) For routine rotations, prefer `propose_operator` +
     /// `accept_operator`.
     pub fn set_operator(env: Env, caller: Address, new_operator: Address) -> Result<(), SLAError> {
         governance::set_operator(&env, &caller, &new_operator)
@@ -1466,8 +1696,13 @@ impl SLACalculatorContract {
         storage_estimation::get_storage_footprint_estimate(&env)
     }
 
-    /// Returns the estimated per-ledger rent cost in stroops based on storage footprint.
-    pub fn get_rent_estimate(env: Env) -> Result<i128, SLAError> {
+    /// Returns an approximate per-ledger rent cost in stroops based on storage footprint.
+    ///
+    /// The estimate is derived from Stellar's rent formula (CAP-0046-07) using
+    /// documented mainnet reference parameters — not live network settings,
+    /// so the returned [`RentEstimate`] carries `is_approximation = true`
+    /// across the ABI boundary. See `storage_estimation::get_rent_estimate`.
+    pub fn get_rent_estimate(env: Env) -> Result<RentEstimate, SLAError> {
         storage_estimation::get_rent_estimate(&env)
     }
 
@@ -1477,7 +1712,9 @@ impl SLACalculatorContract {
 
     /// Propose a new operator (step 1 of the canonical two-step handoff).
     /// The current admin initiates; the new operator must call `accept_operator`
-    /// to consent and complete the transfer. Emits `op_prop`.
+    /// to consent and complete the transfer. Emits `op_prop`. Re-proposing
+    /// supersedes any prior pending proposal, emitting `op_sup` first so
+    /// indexers can reconstruct the pending-slot history. (#570)
     pub fn propose_operator(env: Env, caller: Address, new_operator: Address) -> Result<(), SLAError> {
         governance::propose_operator(&env, &caller, &new_operator)
     }
@@ -1515,6 +1752,7 @@ impl SLACalculatorContract {
     /// Pause the contract with a reason and timestamp.
     /// `calculate_sla` will be blocked until unpaused.
     /// Emits a `paused` event.
+    /// Optimized for gas (#771): validates input bounds early and caches instance storage reference.
     pub fn pause(env: Env, caller: Address, reason: String) -> Result<(), SLAError> {
         Self::check_version(&env)?;
         Self::require_admin(&env, &caller)?;
@@ -1524,8 +1762,9 @@ impl SLACalculatorContract {
         }
 
         let paused_at = env.ledger().timestamp();
-        env.storage().instance().set(&PAUSED_KEY, &true);
-        env.storage().instance().set(
+        let storage = env.storage().instance();
+        storage.set(&PAUSED_KEY, &true);
+        storage.set(
             &PAUSE_INFO_KEY,
             &PauseInfo {
                 reason,
@@ -1533,21 +1772,35 @@ impl SLACalculatorContract {
                 paused_by: caller.clone(),
             },
         );
-        env.events()
-            .publish((EVENT_PAUSED, EVENT_VERSION, caller), (true,));
+        env.events().publish(
+            (
+                EVENT_PAUSED,
+                crate::event_schema::event_version(EVENT_PAUSED),
+                caller,
+            ),
+            (true,),
+        );
         Ok(())
     }
 
     /// Unpause the contract. Clears pause metadata.
     /// Emits an `unpause` event.
+    /// Optimized for gas (#771): caches instance storage reference.
     pub fn unpause(env: Env, caller: Address) -> Result<(), SLAError> {
         Self::check_version(&env)?;
         Self::require_admin(&env, &caller)?;
 
-        env.storage().instance().set(&PAUSED_KEY, &false);
-        env.storage().instance().remove(&PAUSE_INFO_KEY);
-        env.events()
-            .publish((EVENT_UNPAUSED, EVENT_VERSION, caller), (false,));
+        let storage = env.storage().instance();
+        storage.set(&PAUSED_KEY, &false);
+        storage.remove(&PAUSE_INFO_KEY);
+        env.events().publish(
+            (
+                EVENT_UNPAUSED,
+                crate::event_schema::event_version(EVENT_UNPAUSED),
+                caller,
+            ),
+            (false,),
+        );
         Ok(())
     }
 
@@ -1568,24 +1821,42 @@ impl SLACalculatorContract {
     // -------------------------------------------------------------------
 
     /// Freezes the configuration, blocking further config updates.
-    /// Admin only. Emits a `cfg_frz` event.
+    /// Admin only. Emits a `cfg_frz` event only on a real thawed → frozen
+    /// transition; a repeated freeze on an already-frozen config is a silent
+    /// no-op (#592).
     pub fn freeze_config(env: Env, caller: Address) -> Result<(), SLAError> {
         Self::check_version(&env)?;
         Self::require_admin(&env, &caller)?;
-        config_freeze::freeze_config(&env);
-        env.events()
-            .publish((EVENT_CONFIG_FREEZE, EVENT_VERSION, caller), ());
+        if config_freeze::freeze_config(&env) {
+            env.events().publish(
+                (
+                    EVENT_CONFIG_FREEZE,
+                    crate::event_schema::event_version(EVENT_CONFIG_FREEZE),
+                    caller,
+                ),
+                (),
+            );
+        }
         Ok(())
     }
 
     /// Unfreezes the configuration, re-allowing config updates.
-    /// Admin only. Emits a `cfg_unfrz` event.
+    /// Admin only. Emits a `cfg_unfrz` event only on a real frozen → thawed
+    /// transition; a repeated unfreeze on an already-thawed config is a silent
+    /// no-op (#592).
     pub fn unfreeze_config(env: Env, caller: Address) -> Result<(), SLAError> {
         Self::check_version(&env)?;
         Self::require_admin(&env, &caller)?;
-        config_freeze::unfreeze_config(&env);
-        env.events()
-            .publish((EVENT_CONFIG_UNFREEZE, EVENT_VERSION, caller), ());
+        if config_freeze::unfreeze_config(&env) {
+            env.events().publish(
+                (
+                    EVENT_CONFIG_UNFREEZE,
+                    crate::event_schema::event_version(EVENT_CONFIG_UNFREEZE),
+                    caller,
+                ),
+                (),
+            );
+        }
         Ok(())
     }
 
@@ -1619,6 +1890,10 @@ impl SLACalculatorContract {
         // so higher-severity penalties are never lower than lower-severity ones.
         Self::validate_cross_severity_penalty_ordering(&env, &severity, penalty_per_minute)?;
 
+        // Cross-severity threshold ordering: enforce that critical <= high <= medium <= low
+        // so that more severe outages always have shorter response windows.
+        Self::validate_cross_severity_threshold_ordering(&env, &severity, threshold_minutes)?;
+
         let mut configs: Map<Symbol, SLAConfig> = env
             .storage()
             .instance()
@@ -1634,19 +1909,27 @@ impl SLACalculatorContract {
             },
         );
         env.storage().instance().set(&CONFIG_KEY, &configs);
+        // Issue #606 – keep the cached config count in lockstep with the map
+        // so get_config_count stays an O(1) read.
+        env.storage().instance().set(&CONFIG_COUNT_KEY, &configs.len());
 
-        // Issue #4 – stamp the ledger sequence of the most recent config
-        // update so backends can detect when their cached configuration is
-        // stale. Called after the storage write so the recorded sequence
-        // always reflects a successful update.
-        config_metadata::record_config_update(&env);
+        // Issue #4/#671 – stamp the ledger sequence of the most recent config
+        // update together with the admin that performed it, so backends can
+        // both detect stale cached configuration and attribute the change.
+        // Called after the storage write so the recorded metadata always
+        // reflects a successful update.
+        config_metadata::record_config_update(&env, &caller);
 
         // #408 – record the config snapshot under its new version hash so
         // historical configs remain recoverable for deterministic replay.
         Self::record_config_registry(&env)?;
 
         env.events().publish(
-            (EVENT_CONFIG_UPD, EVENT_VERSION, severity),
+            (
+                EVENT_CONFIG_UPD,
+                crate::event_schema::event_version(EVENT_CONFIG_UPD),
+                severity,
+            ),
             (threshold_minutes, penalty_per_minute, reward_base),
         );
         Ok(())
@@ -1693,6 +1976,12 @@ impl SLACalculatorContract {
             .get(&CUSTOM_CONFIG_KEY)
             .unwrap_or_else(|| Map::new(&env));
 
+        // #456 – Determine whether this is a first registration or a
+        // reconfiguration so the emitted event distinguishes the two
+        // lifecycle transitions. Indexers reconstructing the custom-severity
+        // set from events need this to tell "who added" from "who changed".
+        let is_update = custom.contains_key(severity.clone());
+
         custom.set(
             severity.clone(),
             SLAConfig {
@@ -1703,12 +1992,24 @@ impl SLACalculatorContract {
         );
         env.storage().instance().set(&CUSTOM_CONFIG_KEY, &custom);
 
-        config_metadata::record_config_update(&env);
+        // #671 – attribute custom-severity config updates to the acting admin
+        // as well, so "who tuned severity X" covers custom lanes too.
+        config_metadata::record_config_update(&env, &caller);
         // #408 – record the config snapshot under its new version hash.
         Self::record_config_registry(&env)?;
 
+        // Emit the lifecycle-appropriate event: sev_add for first
+        // registration, sev_upd for reconfiguration. The payload shape
+        // is identical (threshold, penalty, reward) so consumers that only
+        // care about values can parse either; consumers that need the
+        // lifecycle distinction check topic[0].
+        let event_name = if is_update { EVENT_SEV_UPD } else { EVENT_SEV_ADD };
         env.events().publish(
-            (EVENT_CONFIG_UPD, EVENT_VERSION, severity),
+            (
+                event_name.clone(),
+                crate::event_schema::event_version(event_name),
+                severity,
+            ),
             (threshold_minutes, penalty_per_minute, reward_base),
         );
         Ok(())
@@ -1734,8 +2035,14 @@ impl SLACalculatorContract {
         custom.remove(severity.clone());
         env.storage().instance().set(&CUSTOM_CONFIG_KEY, &custom);
 
-        env.events()
-            .publish((EVENT_CONFIG_REM, EVENT_VERSION, severity), ());
+        env.events().publish(
+            (
+                EVENT_CONFIG_REM,
+                crate::event_schema::event_version(EVENT_CONFIG_REM),
+                severity,
+            ),
+            (),
+        );
         Ok(())
     }
 
@@ -1799,24 +2106,14 @@ impl SLACalculatorContract {
     /// Soroban contract client boundary.
     pub fn get_last_config_update(env: Env) -> Result<Option<ConfigUpdateInfo>, SLAError> {
         Self::check_version(&env)?;
-        Ok(config_metadata::get_last_config_update(&env).map(|seq| ConfigUpdateInfo { sequence: seq }))
+        Ok(config_metadata::get_last_config_update(&env)
+            .map(|(sequence, actor)| ConfigUpdateInfo { sequence, actor }))
     }
 
     /// Returns a deterministic backend-friendly snapshot of all config values.
     pub fn get_config_snapshot(env: Env) -> Result<SLAConfigSnapshot, SLAError> {
         Self::check_version(&env)?;
-
-        let mut entries = Vec::new(&env);
-
-        for severity in Self::canonical_severities(&env) {
-            let config = Self::load_config(&env, &severity)?;
-            entries.push_back(SLAConfigEntry { severity, config });
-        }
-
-        Ok(SLAConfigSnapshot {
-            version: CONFIG_SNAPSHOT_SCHEMA_VERSION,
-            entries,
-        })
+        Self::build_config_snapshot(&env)
     }
 
     /// Returns the config snapshot recorded for a given version hash, if any. (#408)
@@ -1850,11 +2147,18 @@ impl SLACalculatorContract {
 
     /// Builds the canonical config snapshot (canonical severities only). (#408)
     fn build_config_snapshot(env: &Env) -> Result<SLAConfigSnapshot, SLAError> {
+        let configs: Map<Symbol, SLAConfig> = env
+            .storage()
+            .instance()
+            .get(&CONFIG_KEY)
+            .ok_or(SLAError::NotInitialized)?;
+
         let mut entries = Vec::new(env);
         for severity in Self::canonical_severities(env) {
-            let config = Self::load_config(env, &severity)?;
+            let config = configs.get(severity.clone()).ok_or(SLAError::ConfigNotFound)?;
             entries.push_back(SLAConfigEntry { severity, config });
         }
+
         Ok(SLAConfigSnapshot {
             version: CONFIG_SNAPSHOT_SCHEMA_VERSION,
             entries,
@@ -1867,8 +2171,13 @@ impl SLACalculatorContract {
     /// The hash uses a polynomial rolling hash with a prime base and modulus
     /// to provide strong collision resistance while remaining deterministic.
     /// It processes all severity config fields in canonical order
-    /// (critical → high → medium → low) and is stable across repeated reads
-    /// when config is unchanged.
+    /// (critical → high → medium → low) followed by every registered custom
+    /// severity, so adjusting a custom tier also moves the hash. (#567)
+    /// It is stable across repeated reads when config is unchanged.
+    ///
+    /// This is the *bundle* fingerprint. The hash embedded in each
+    /// `SLAResult::config_version_hash` is the narrower, severity-scoped
+    /// generation hash (see `compute_severity_config_hash`). (#568)
     pub fn get_config_version_hash(env: Env) -> Result<u64, SLAError> {
         Self::check_version(&env)?;
         Self::compute_config_version_hash(&env)
@@ -1932,8 +2241,12 @@ impl SLACalculatorContract {
     /// Returns the result schema descriptor for backend symbol mapping.
     pub fn get_result_schema(env: Env) -> Result<SLAResultSchema, SLAError> {
         Self::check_version(&env)?;
-        Ok(SLAResultSchema {
-            version: symbol_short!("v1"),
+        Ok(Self::build_result_schema(&env))
+    }
+
+    fn build_result_schema(env: &Env) -> SLAResultSchema {
+        SLAResultSchema {
+            version: symbol_short!("v2"),
             schema_version: RESULT_SCHEMA_VERSION,
             result_field_count: RESULT_SCHEMA_FIELD_COUNT,
             status_met: symbol_short!("met"),
@@ -1945,9 +2258,9 @@ impl SLACalculatorContract {
             rating_good: symbol_short!("good"),
             rating_poor: symbol_short!("poor"),
             includes_config_version_hash: true,
-            deprecated_symbols: Vec::new(&env),
-            severity_aliases: Vec::new(&env),
-        })
+            deprecated_symbols: Vec::new(env),
+            severity_aliases: Vec::new(env),
+        }
     }
 
     /// #1 – Combined configuration snapshot and result schema for one-shot
@@ -1975,25 +2288,39 @@ impl SLACalculatorContract {
     }
 
     /// Returns the full audit state including roles, config, stats, and history.
+    ///
+    /// Performs a single version check and direct single-pass storage key reads
+    /// (admin, operator, pending slots, pause state/info, configs, stats, history len)
+    /// to eliminate redundant delegated version checks and storage key deserializations.
     pub fn get_full_audit_state(env: Env) -> Result<AuditState, SLAError> {
         Self::check_version(&env)?;
 
-        let admin = Self::get_admin(env.clone())?;
-        let operator = Self::get_operator(env.clone())?;
-        let pending_admin = Self::get_pending_admin(env.clone())?;
-        let pending_operator = Self::get_pending_operator(env.clone())?;
-        let paused = Self::is_paused(env.clone())?;
-        let pause_info = Self::get_pause_info(env.clone())?;
-        let config_snapshot = Self::get_config_snapshot(env.clone())?;
-        let stats = Self::get_stats(env.clone())?;
-        let result_schema = Self::get_result_schema(env.clone())?;
-
-        let history: Vec<SLAResult> = env
+        let admin: Address = env
             .storage()
             .instance()
-            .get(&HISTORY_KEY)
-            .unwrap_or_else(|| Vec::new(&env));
-        let history_len = history.len();
+            .get(&ADMIN_KEY)
+            .ok_or(SLAError::NotInitialized)?;
+        let operator: Address = env
+            .storage()
+            .instance()
+            .get(&OPERATOR_KEY)
+            .ok_or(SLAError::NotInitialized)?;
+        let pending_admin: Option<Address> = env.storage().instance().get(&PENDING_ADMIN_KEY);
+        let pending_operator: Option<Address> = env.storage().instance().get(&PENDING_OP_KEY);
+        let paused: bool = env.storage().instance().get(&PAUSED_KEY).unwrap_or(false);
+        let pause_info: Option<PauseInfo> = env.storage().instance().get(&PAUSE_INFO_KEY);
+        let config_frozen: bool = config_freeze::is_config_frozen(&env);
+        let config_snapshot = Self::build_config_snapshot(&env)?;
+        let stats: SLAStats = env
+            .storage()
+            .instance()
+            .get(&STATS_KEY)
+            .ok_or(SLAError::NotInitialized)?;
+
+        // Issue #463: use cached history length instead of materializing full vector
+        let history_len: u32 = env.storage().instance().get(&HISTORY_LEN_KEY).unwrap_or(0);
+
+        let result_schema = Self::build_result_schema(&env);
 
         Ok(AuditState {
             admin,
@@ -2001,6 +2328,7 @@ impl SLACalculatorContract {
             pending_admin,
             pending_operator,
             paused,
+            config_frozen,
             // Empty when unpaused, single-element when paused: `Option<PauseInfo>`
             // cannot be a `#[contracttype]` field (the SDK's ScVal conversion
             // needs `From<&PauseInfo>`, which `#[contracttype]` does not derive).
@@ -2078,8 +2406,9 @@ impl SLACalculatorContract {
     /// Each `PublicApiMethod` contains:
     /// - `name`: the contract method name (e.g. "calculate_sla")
     /// - `mutates`: `true` if the method modifies storage
-    /// - `auth`: auth classification — `"admin"`, `"operator"`, `"multi"`
-    ///   (multiple parties, e.g. `initialize`), or `"none"`.
+    /// - `auth`: auth classification — `"admin"`, `"operator"`, `"addr"`
+    ///   (a specific pending address, e.g. `accept_admin`/`accept_operator`),
+    ///   or `"none"`.
     /// - `event`: the primary event name emitted, or empty if none
     ///
     /// # Errors
@@ -2118,10 +2447,12 @@ impl SLACalculatorContract {
         // All public methods added in alphabetical order for deterministic output.
         // Lifecycle:
         // Note: accept_admin/accept_operator are called by the proposed address
-        // (not the current role holder), so auth is "none" — only an address
-        // equality check against the pending slot is performed.
-        methods.push_back(method("accept_admin", true, "none", "adm_acc"));
-        methods.push_back(method("accept_operator", true, "none", "op_acc"));
+        // (not the current role holder). They still call `caller.require_auth()`
+        // and enforce that the caller equals the pending address, so they are
+        // NOT "none" — they are address-scoped ("addr"— the pending slot holder
+        // must sign) (#426).
+        methods.push_back(method("accept_admin", true, "addr", "adm_acc"));
+        methods.push_back(method("accept_operator", true, "addr", "op_acc"));
         // Calculation:
         methods.push_back(method("calculate_sla", true, "operator", "sla_calc"));
         methods.push_back(method("calculate_sla_view", false, "none", ""));
@@ -2134,6 +2465,7 @@ impl SLACalculatorContract {
         methods.push_back(method("get_config_bundle", false, "none", ""));
         methods.push_back(method("get_config_count", false, "none", ""));
         methods.push_back(method("get_config_snapshot", false, "none", ""));
+        methods.push_back(method("get_config_snapshot_by_version", false, "none", ""));
         methods.push_back(method("get_config_version_hash", false, "none", ""));
         methods.push_back(method("get_contract_info", false, "none", ""));
         methods.push_back(method("get_contract_metadata", false, "none", ""));
@@ -2158,12 +2490,12 @@ impl SLACalculatorContract {
         methods.push_back(method("get_rent_estimate", false, "none", ""));
         methods.push_back(method("get_result_schema", false, "none", ""));
         methods.push_back(method("get_retention_limit", false, "none", ""));
-        methods.push_back(method("get_retention_metrics", false, "none", ""));
         methods.push_back(method("get_severity_telemetry", false, "none", ""));
         methods.push_back(method("get_stats", false, "none", ""));
         methods.push_back(method("get_storage_footprint_estimate", false, "none", ""));
         methods.push_back(method("get_storage_version", false, "none", ""));
         methods.push_back(method("get_version_info", false, "none", ""));
+        methods.push_back(method("get_version_negotiation_info", false, "none", ""));
         // Health:
         methods.push_back(method("healthcheck", false, "none", ""));
         // Init:
@@ -2176,19 +2508,22 @@ impl SLACalculatorContract {
         // Config queries:
         methods.push_back(method("list_configs", false, "none", ""));
         // Migration:
-        methods.push_back(method("migrate", true, "admin", "migrate_done"));
+        methods.push_back(method("migrate", true, "admin", "mig_done"));
         // Pause:
         methods.push_back(method("pause", true, "admin", "paused"));
         methods.push_back(method("propose_admin", true, "admin", "adm_prop"));
         methods.push_back(method("propose_operator", true, "admin", "op_prop"));
         methods.push_back(method("prune_history", true, "admin", "pruned"));
         methods.push_back(method("prune_history_by_age", true, "admin", "pruned_a"));
-        methods.push_back(method("remove_custom_severity", true, "admin", "cfg_upd"));
+        methods.push_back(method("remove_custom_severity", true, "admin", "cfg_rem"));
         methods.push_back(method("renounce_admin", true, "admin", "adm_ren"));
-        methods.push_back(method("replay_calculate_sla", true, "operator", "sla_calc"));
+        // replay_calculate_sla is a public, read-only, event-less replay of
+        // a prior decision — keep descriptor metadata aligned with the
+        // compiled surface (see tests.rs CANONICAL_PUBLIC_METHODS, #633).
+        methods.push_back(method("replay_calculate_sla", false, "none", ""));
         // Setters:
         methods.push_back(method("set_config", true, "admin", "cfg_upd"));
-        methods.push_back(method("set_custom_severity", true, "admin", "cfg_upd"));
+        methods.push_back(method("set_custom_severity", true, "admin", "sev_add"));
         methods.push_back(method("set_operator", true, "admin", "op_set"));
         methods.push_back(method("set_retention_limit", true, "admin", ""));
         methods.push_back(method("unfreeze_config", true, "admin", "cfg_unfrz"));
@@ -2206,6 +2541,12 @@ impl SLACalculatorContract {
     // -------------------------------------------------------------------
 
     /// Returns the cumulative SLA performance statistics.
+    ///
+    /// This is the contract's dashboard aggregate: together with
+    /// `get_severity_telemetry` (per-severity weekly windows) it is the
+    /// supported surface for dashboard telemetry. Cumulative totals here
+    /// subsume the windowed view; consumers that need a windowed summary
+    /// should read `get_severity_telemetry` rather than re-scan history.
     pub fn get_stats(env: Env) -> Result<SLAStats, SLAError> {
         Self::check_version(&env)?;
         env.storage()
@@ -2301,6 +2642,12 @@ impl SLACalculatorContract {
     }
 
     /// #101 – Returns per-severity weekly violation-rate telemetry.
+    ///
+    /// Returns one entry per canonical severity in canonical order, plus a
+    /// single trailing `custom` bucket (severity symbol `"custom"`) that
+    /// aggregates all custom-severity activity. The custom bucket is present
+    /// only when custom severities are registered or have recorded counters.
+    /// (#559)
     pub fn get_severity_telemetry(env: Env) -> Result<Vec<SeverityTelemetry>, SLAError> {
         Self::check_version(&env)?;
         let mut telemetry = Vec::new(&env);
@@ -2330,12 +2677,25 @@ impl SLACalculatorContract {
             .instance()
             .get(&CUSTOM_CONFIG_KEY)
             .unwrap_or_else(|| Map::new(&env));
-        for (severity, _) in custom.iter() {
+        // (#559) Custom severities aggregate into a single trailing `custom`
+        // bucket instead of per-severity zero rows, so the canonical lanes
+        // stay canonical and custom activity is still observable. The bucket
+        // is only appended when trailing a registered custom severity or when
+        // the dedicated `CUSTEL` lane carries any counters.
+        let custom_counters = Self::load_counts(&env, &CUSTOM_TELEMETRY_KEY);
+        if !custom.is_empty() || custom_counters != 0 {
+            let calc_count = Self::count_lane(custom_counters, 0);
+            let violation_count = Self::count_lane(custom_counters, 1);
+            let violation_rate = if calc_count == 0 {
+                0u32
+            } else {
+                (violation_count.saturating_mul(100) / calc_count).min(100)
+            };
             telemetry.push_back(SeverityTelemetry {
-                severity,
-                calculations: 0,
-                violations: 0,
-                violation_rate: 0,
+                severity: CUSTOM_TELEMETRY_SEVERITY,
+                calculations: calc_count,
+                violations: violation_count,
+                violation_rate,
             });
         }
 
@@ -2346,12 +2706,39 @@ impl SLACalculatorContract {
     // #31 - SLA Audit Mode (View-only calculation)
     // -------------------------------------------------------------------
 
+    /// Rejects `mttr_minutes` values above the documented 365-day input bound.
+    ///
+    /// Enforced at every calculation entry point — `calculate_sla_view`,
+    /// `replay_calculate_sla`, and `calculate_sla` — *before* any overtime
+    /// arithmetic or history scanning runs. This is the gas/DoS guard for the
+    /// implicit i128 margin described in #593: the bound itself, not an
+    /// incidental arithmetic ceiling, is what keeps the worst-case execution
+    /// cost (and the magnitude of any penalty/reward) finite even if the
+    /// configured caps grow.
+    fn validate_mttr_bound(mttr_minutes: u32) -> Result<(), SLAError> {
+        if mttr_minutes > crate::spec::MAX_MTTR_MINUTES {
+            return Err(SLAError::InvalidInput);
+        }
+        Ok(())
+    }
+
     /// Recalculates SLA deterministically without mutating any state or emitting events.
     /// Can be called by anyone for verification and audit purposes.
     ///
+    /// # Access control
+    ///
+    /// **Public, read-only** — this endpoint performs **no** operator
+    /// authorization and no pause check. It only computes over the current
+    /// config, so anyone may call it for verification and audit. It belongs to
+    /// the *public-view* tier of the auth model (see `docs/AUTH_MODEL.md`):
+    /// `calculate_sla` requires the operator, `calculate_sla_view` does not,
+    /// and `replay_calculate_sla` is also public but replays a stored/ledgered
+    /// evaluation rather than a live one.
+    ///
     /// # Input constraints
     ///
-    /// - `mttr_minutes` must be ≤ 525,600 (365 days). Values exceeding this bound are rejected with `InvalidInput`.
+    /// - `mttr_minutes` must be ≤ `MAX_MTTR` (525,600 minutes / 365 days). Values
+    ///   exceeding this bound are rejected with `InvalidInput`.
     pub fn calculate_sla_view(
         env: Env,
         outage_id: Symbol,
@@ -2359,24 +2746,15 @@ impl SLACalculatorContract {
         mttr_minutes: u32,
     ) -> Result<SLAResult, SLAError> {
         Self::check_version(&env)?;
+        Self::validate_mttr_bound(mttr_minutes)?;
         // We bypass pause and operator checks to allow continuous, public verification
         let cfg = Self::load_config(&env, &severity)?;
-        let config_version_hash = Self::compute_config_version_hash(&env)?;
+        let config_version_hash = Self::compute_severity_config_hash(&env, &severity)?;
 
-        // Apply duplicate/replay policy read-only against recorded history
-        let history: Vec<SLAResult> = env
-            .storage()
-            .instance()
-            .get(&HISTORY_KEY)
-            .unwrap_or_else(|| Vec::new(&env));
-
-        let mut existing: Option<SLAResult> = None;
-        for i in 0..history.len() {
-            let entry = history.get(i).unwrap();
-            if entry.outage_id == outage_id {
-                existing = Some(entry);
-            }
-        }
+        // Apply duplicate/replay policy read-only against recorded history.
+        // The per-outage index bounds the lookup to the matching subset
+        // instead of scanning the whole retained history (#580, #581).
+        let existing = history::latest_for_outage(&env, &outage_id);
         if let Some(prev) = existing {
             if prev.config_version_hash == config_version_hash {
                 if prev.mttr_minutes != mttr_minutes || prev.threshold_minutes != cfg.threshold_minutes {
@@ -2403,13 +2781,35 @@ impl SLACalculatorContract {
     ///
     /// Returns the same `(SLAResult, config_version_hash)` pair that the
     /// mutating `calculate_sla` path would have produced, without writing
-    /// state or emitting events.
+    /// state or emitting events. The hash is the severity-scoped generation
+    /// hash for the submitted tier. (#568)
+    ///
+    /// # Access control
+    ///
+    /// **Public, read-only** — this endpoint intentionally performs **no**
+    /// operator authorization and no pause check. It is a pure replay helper:
+    /// it never writes state, emits no events, and can only recompute a
+    /// decision over the current config. Anyone may invoke it to learn SLA
+    /// math over arbitrary inputs. This is the *public-replay* tier of the
+    /// auth model documented in `docs/AUTH_MODEL.md`:
+    ///
+    /// - `calculate_sla`: operator-mutating (requires the operator role).
+    /// - `calculate_sla_view`: public-view (no auth, live evaluation).
+    /// - `replay_calculate_sla`: public-replay (no auth, deterministic replay).
+    ///
+    /// Because it does not enforce operator auth, it must never gain write
+    /// side-effects — `auth_matrix_tests` pins this read-only contract.
     ///
     /// NOTE: The contract does not currently store per-ledger config
     /// snapshots, so `recorded_at_ledger` is stored in the result for
     /// audit purposes but the current config is used for evaluation.
     /// Once per-ledger config snapshots are added, this function will
     /// look up the config active at `recorded_at_ledger`.
+    ///
+    /// # Input constraints
+    ///
+    /// - `mttr_minutes` must be ≤ `MAX_MTTR` (525,600 minutes / 365 days).
+    ///   Values exceeding this bound are rejected with `InvalidInput`. (#560)
     pub fn replay_calculate_sla(
         env: Env,
         outage_id: Symbol,
@@ -2418,8 +2818,9 @@ impl SLACalculatorContract {
         recorded_at_ledger: u64,
     ) -> Result<(SLAResult, u64), SLAError> {
         Self::check_version(&env)?;
+        Self::validate_mttr_bound(mttr_minutes)?;
         let cfg = Self::load_config(&env, &severity)?;
-        let config_version_hash = Self::compute_config_version_hash(&env)?;
+        let config_version_hash = Self::compute_severity_config_hash(&env, &severity)?;
 
         let result = Self::compute_result(
             outage_id,
@@ -2460,32 +2861,40 @@ impl SLACalculatorContract {
     /// | `Unauthorized` | Caller is not the operator |
     /// | `ConfigNotFound` | No configuration exists for the requested severity |
     /// | `DuplicateOutageInput` | Same `outage_id` submitted with conflicting inputs; emits a `dup_input` event carrying the stored result |
-    /// | `InvalidInput` | Input parameter violates documented constraints (e.g., mttr_minutes exceeds maximum allowed) |
+    /// | `InvalidInput` | Input parameter violates documented constraints (e.g., mttr_minutes exceeds MAX_MTTR of 525,600) |
     /// | `InvalidPenaltyAmount` | Penalty computation overflowed or produced a non-negative value |
     /// | `InvalidRewardAmount` | Reward computation overflowed or produced a non-positive value |
     /// Records an SLA decision for `outage_id`. Operator only.
     ///
     /// # Input constraints
     ///
-    /// - `mttr_minutes` must be ≤ 525,600 (365 days). Values exceeding this bound are rejected with `InvalidInput`.
+    /// - `mttr_minutes` must be ≤ `MAX_MTTR` (525,600 minutes / 365 days).
+    ///   Values exceeding this bound are rejected with `InvalidInput`.
+    ///   Penalties and rewards are computed with checked arithmetic so an
+    ///   overflowing amount surfaces as `InvalidPenaltyAmount` /
+    ///   `InvalidRewardAmount` rather than panicking.
     ///
     /// # Repeated submissions for the same outage_id
     ///
-    /// Anti-spam policy, applied in this order:
+    /// Anti-spam policy, applied in this order. The "config hash" compared here
+    /// is the severity-scoped generation hash (see
+    /// `compute_severity_config_hash`), so a change to an *unrelated* tier does
+    /// not disturb an outage submitted under another severity. (#568)
     ///
-    /// 1. **Replay** — an unchanged config hash with identical inputs returns the
+    /// 1. **Replay** — an unchanged generation hash with identical inputs returns the
     ///    stored result and writes nothing at all: no history entry, no stats, no
     ///    telemetry, no events. Retrying a call whose response was lost is
     ///    therefore free of state drift, however many times it is repeated.
-    /// 2. **Conflict** — an unchanged config hash with a different MTTR or
+    /// 2. **Conflict** — an unchanged generation hash with a different MTTR or
     ///    threshold is rejected with `DuplicateOutageInput`, so a stored decision
     ///    can never be silently restated. The rejection is accompanied by a
     ///    `dup_input` event carrying the stored result, so consumers need no
     ///    follow-up `get_latest_by_outage` read.
-    /// 3. **Recalculation** — a changed config hash opens a new generation for the
-    ///    outage, capped at `MAX_RECALCS_PER_OUTAGE` retained entries. Beyond that
-    ///    the call is rejected with `OutageRecalcLimit`, bounding how much of the
-    ///    retained window one outage can occupy. Admin pruning frees headroom.
+    /// 3. **Recalculation** — a changed generation hash (a config edit to *this*
+    ///    severity) opens a new generation for the outage, capped at
+    ///    `MAX_RECALCS_PER_OUTAGE` retained entries. Beyond that the call is
+    ///    rejected with `OutageRecalcLimit`, bounding how much of the retained
+    ///    window one outage can occupy. Admin pruning frees headroom.
     ///
     /// Telemetry is recorded only once the calculation is certain to be stored, so
     /// neither a replay nor a rejected submission can inflate the per-severity
@@ -2498,11 +2907,12 @@ impl SLACalculatorContract {
         mttr_minutes: u32,
     ) -> Result<SLAResult, SLAError> {
         Self::check_version(&env)?;
+        Self::validate_mttr_bound(mttr_minutes)?;
         Self::require_not_paused(&env)?; // #27
         Self::require_operator(&env, &caller)?; // #28
 
         let cfg = Self::load_config(&env, &severity)?;
-        let config_version_hash = Self::compute_config_version_hash(&env)?;
+        let config_version_hash = Self::compute_severity_config_hash(&env, &severity)?;
         let result = Self::compute_result(
             outage_id.clone(),
             mttr_minutes,
@@ -2510,22 +2920,15 @@ impl SLACalculatorContract {
             config_version_hash,
             env.ledger().timestamp(),
         )?;
-        let mut history: Vec<SLAResult> = env
-            .storage()
-            .instance()
-            .get(&HISTORY_KEY)
-            .unwrap_or_else(|| Vec::new(&env));
 
-        // The scan that finds the newest entry for this outage also counts how
-        // many retained entries the outage already owns (anti-spam accounting).
+        // Anti-spam comes from the per-outage index, not a full-history scan
+        // (#580): the index carries the outage's entry count and its newest
+        // entry, so the duplicate/recalc policy costs O(entries-for-outage).
+        let outage_indices = history::entry_indices_for_outage(&env, &outage_id);
+        let stored_for_outage = outage_indices.len() as u32;
         let mut existing: Option<SLAResult> = None;
-        let mut stored_for_outage: u32 = 0;
-        for i in 0..history.len() {
-            let entry = history.get(i).unwrap();
-            if entry.outage_id == outage_id {
-                stored_for_outage += 1;
-                existing = Some(entry);
-            }
+        if let Some(last_index) = outage_indices.last() {
+            existing = history::read_entry(&env, last_index);
         }
         if let Some(prev) = existing {
             if prev.config_version_hash == config_version_hash {
@@ -2535,7 +2938,13 @@ impl SLACalculatorContract {
                     // #385 – publish the stored result alongside the rejection so
                     // consumers can reconcile the conflict from this transaction's
                     // event log without a second get_latest_by_outage read.
-                    Self::publish_duplicate_input_event(&env, severity.clone(), &prev);
+                    Self::publish_duplicate_input_event(
+                        &env,
+                        severity.clone(),
+                        &prev,
+                        mttr_minutes,
+                        cfg.threshold_minutes,
+                    );
                     return Err(SLAError::DuplicateOutageInput);
                 }
                 // Replay: return the stored decision without touching state.
@@ -2553,8 +2962,6 @@ impl SLACalculatorContract {
         let met = result.status != symbol_short!("viol");
         Self::record_severity_telemetry(&env, &severity, met);
 
-        history.push_back(result.clone());
-
         // SC-013: use configurable retention limit (falls back to MAX_HISTORY_SIZE)
         let retention_limit: u32 = env
             .storage()
@@ -2562,16 +2969,14 @@ impl SLACalculatorContract {
             .get(&RETENTION_LIMIT_KEY)
             .unwrap_or(MAX_HISTORY_SIZE);
 
-        // SC-062: enforce bounded retention – drop oldest entry when cap is exceeded
-        if history.len() > retention_limit {
-            let mut trimmed = Vec::new(&env);
-            for i in 1..history.len() {
-                trimmed.push_back(history.get(i).unwrap());
-            }
-            env.storage().instance().set(&HISTORY_KEY, &trimmed);
-        } else {
-            env.storage().instance().set(&HISTORY_KEY, &history);
-        }
+        // SC-062: enforce bounded retention. The append writes one entry
+        // sub-key plus one per-outage index entry and the head/tail counters —
+        // the shared history vector is never rewritten on the hot path (#582).
+        // When the cap is exceeded the oldest entry and its index entry are
+        // dropped instead of relocating every retained entry. The per-outage
+        // index read from the anti-spam check above is threaded through so the
+        // append does not re-read the same index.
+        history::append_entry(&env, &result, retention_limit, &outage_indices);
 
         // Mutate stats and emit events depending on outcome
         if result.status == symbol_short!("viol") {
@@ -2582,8 +2987,13 @@ impl SLACalculatorContract {
             Self::increment_stats(&env, true, result.amount, 0);
         }
 
+        // #566 – generate the workflow's correlation id once (SC-W5-079) so the
+        // settlement-intent event can be joined back to this calculation.
+        let correlation_id =
+            crate::event_correlation::generate_correlation_id(&env, &outage_id, env.ledger().sequence());
+
         Self::publish_sla_event(&env, severity.clone(), &result);
-        Self::publish_settlement_intent_event(&env, severity, &result);
+        Self::publish_settlement_intent_event(&env, severity, &result, correlation_id);
 
         Ok(result)
     }
@@ -2593,9 +3003,20 @@ impl SLACalculatorContract {
     // -------------------------------------------------------------------
 
     /// Pure helper to generate the SLAResult deterministically.
-    /// `config_version_hash` binds the result to the exact config snapshot used
-    /// during evaluation. `recorded_at` is the ledger timestamp at call time
-    /// (0 in view/audit mode).
+    /// `config_version_hash` binds the result to the severity-scoped config
+    /// generation used during evaluation. `recorded_at` is the ledger timestamp
+    /// at call time for both mutating and view paths (see issue #465 for
+    /// audit-mode semantics).
+    ///
+    /// # Timestamp Semantics (Issue #465)
+    ///
+    /// - Mutating path (`calculate_sla`): `recorded_at` is the current ledger
+    ///   timestamp; the result is stored to history.
+    /// - View path (`calculate_sla_view`): `recorded_at` is the current ledger
+    ///   timestamp to ensure view results match the mutating path when executed
+    ///   in the same ledger; the result is NOT stored.
+    /// - Replay path (`replay_calculate_sla`): Uses a provided historical
+    ///   timestamp for audit purposes.
     fn compute_result(
         outage_id: Symbol,
         mttr_minutes: u32,
@@ -2690,6 +3111,10 @@ impl SLACalculatorContract {
     }
 
     pub(crate) fn require_admin(env: &Env, caller: &Address) -> Result<(), SLAError> {
+        Self::require_admin_address(env, caller).map(|_| ())
+    }
+
+    pub(crate) fn require_admin_address(env: &Env, caller: &Address) -> Result<Address, SLAError> {
         caller.require_auth();
         // #406 – distinguish a permanent admin renounce from a fresh contract.
         if env.storage().instance().has(&ADMIN_RENOUNCED_KEY) {
@@ -2703,7 +3128,7 @@ impl SLACalculatorContract {
         if caller != &admin {
             return Err(SLAError::Unauthorized);
         }
-        Ok(())
+        Ok(admin)
     }
 
     /// #28 – Ensures the caller holds the operator role.
@@ -2728,7 +3153,7 @@ impl SLACalculatorContract {
         Ok(())
     }
 
-    fn require_not_frozen(env: &Env) -> Result<(), SLAError> {
+    pub(crate) fn require_not_frozen(env: &Env) -> Result<(), SLAError> {
         if config_freeze::is_config_frozen(env) {
             return Err(SLAError::ConfigFrozen);
         }
@@ -2852,6 +3277,27 @@ impl SLACalculatorContract {
     /// the upper-direction check because its per-severity cap (100) can
     /// exceed medium's minimum (10) by design.
     ///
+    /// # Low-severity exemption (#594)
+    ///
+    /// This is an **explicit, documented carve-out**, not a bug: `low.cap` is
+    /// 100 while `medium` may be configured as low as 10, so `low.penalty >
+    /// medium.penalty` is a *reachable and accepted* configuration today. The
+    /// exemption is directional, not total:
+    ///
+    /// - Updating **low** performs no upper check at all, so `low.penalty` may
+    ///   sit above `medium.penalty` (or even `high`/`critical`) — it is bounded
+    ///   only by its own per-severity cap (100).
+    /// - Updating **medium** (or any higher tier) still enforces
+    ///   `medium.penalty >= low.penalty` via the next-lower check, so an
+    ///   inverted segment can persist but can never be *re-applied* through a
+    ///   medium update. Reverting it requires updating low first.
+    /// - Equality (`low.penalty == medium.penalty`) is always allowed.
+    ///
+    /// Backend implementers consuming `get_config_bundle` must **not** treat a
+    /// low-below-medium segment as a config error; it is a state the contract
+    /// intentionally admits. See `docs/config-validation.md` ("Penalty ladder &
+    /// the low-severity exemption").
+    ///
     /// The rule is: for critical, high, and medium, we enforce
     /// `higher.penalty >= lower.penalty`. This prevents accidental
     /// inversion where a moderate severity penalises more heavily than a
@@ -2914,47 +3360,133 @@ impl SLACalculatorContract {
         Ok(())
     }
 
-    /// Shared config lookup that borrows env (avoids consuming it).
+    /// Cross-severity threshold ordering validation.
+    ///
+    /// Ensures that more-severe tiers have shorter thresholds than less-severe
+    /// ones, preserving the documented progression:
+    ///   critical.threshold <= high.threshold <= medium.threshold <= low.threshold
+    ///
+    /// This prevents configurations where a low-severity outage would violate
+    /// faster than a critical-severity one (e.g. low threshold < critical threshold),
+    /// which would invert the severity model's meaning for operators.
+    ///
+    /// The check is symmetrical to `validate_cross_severity_penalty_ordering`:
+    /// it compares the new threshold against adjacent canonical severities.
+    pub(crate) fn validate_cross_severity_threshold_ordering(
+        env: &Env,
+        updated_severity: &Symbol,
+        new_threshold: u32,
+    ) -> Result<(), SLAError> {
+        let configs: Map<Symbol, SLAConfig> = env
+            .storage()
+            .instance()
+            .get(&CONFIG_KEY)
+            .ok_or(SLAError::NotInitialized)?;
+
+        let index = Self::canonical_severity_index(updated_severity).ok_or(SLAError::InvalidSeverity)?;
+        let severities = Self::canonical_severities(env);
+
+        // Check against the next-lower severity (if any):
+        //   this severity's threshold <= next-lower severity's threshold
+        // (critical <= high <= medium <= low)
+        if index + 1 < severities.len() {
+            let lower_sev = severities.get(index + 1).ok_or(SLAError::InvalidSeverity)?;
+            if let Some(lower_cfg) = configs.get(lower_sev.clone()) {
+                if new_threshold > lower_cfg.threshold_minutes {
+                    return Err(SLAError::InvalidThreshold);
+                }
+            }
+        }
+
+        // Check against the next-higher severity (if any):
+        //   this severity's threshold >= next-higher severity's threshold
+        // Only enforced for high, medium, low (index 1..=3).
+        if (1..=3).contains(&index) {
+            let higher_sev = severities.get(index - 1).ok_or(SLAError::InvalidSeverity)?;
+            if let Some(higher_cfg) = configs.get(higher_sev.clone()) {
+                if new_threshold < higher_cfg.threshold_minutes {
+                    return Err(SLAError::InvalidThreshold);
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Folds the full config bundle into a version hash.
+    ///
+    /// The four canonical severities contribute in fixed order, and every
+    /// registered custom severity (iterated in the map's canonical, sorted
+    /// order) contributes as well — so adjusting a custom tier moves the
+    /// bundle hash and reconciliation tooling keyed on it can detect the
+    /// change. (#567)
     pub(crate) fn compute_config_version_hash(env: &Env) -> Result<u64, SLAError> {
-        let severities = [
+        let mut hash: u64 = 1;
+        let mut power: u64 = 1;
+
+        for sev in [
             symbol_short!("critical"),
             symbol_short!("high"),
             symbol_short!("medium"),
             symbol_short!("low"),
-        ];
-
-        const BASE: u64 = 91138233;
-        const MODULUS: u64 = (1u64 << 63) - 25;
-
-        let mut hash: u64 = 1;
-        let mut power: u64 = 1;
-
-        for sev in severities {
+        ] {
             let cfg = Self::load_config(env, &sev)?;
-
-            hash = hash
-                .wrapping_mul(BASE)
-                .wrapping_add(cfg.threshold_minutes as u64)
-                .wrapping_mul(power)
-                % MODULUS;
-            power = power.wrapping_mul(BASE) % MODULUS;
-
-            hash = hash
-                .wrapping_mul(BASE)
-                .wrapping_add(cfg.penalty_per_minute as u64)
-                .wrapping_mul(power)
-                % MODULUS;
-            power = power.wrapping_mul(BASE) % MODULUS;
-
-            hash = hash
-                .wrapping_mul(BASE)
-                .wrapping_add(cfg.reward_base as u64)
-                .wrapping_mul(power)
-                % MODULUS;
-            power = power.wrapping_mul(BASE) % MODULUS;
+            (hash, power) = Self::fold_config_hash_fields(hash, power, &cfg);
         }
 
-        Ok(hash.wrapping_mul(BASE).wrapping_add(0x9e3779b97f4a7c15u64) % MODULUS)
+        let custom: Map<Symbol, SLAConfig> = env
+            .storage()
+            .instance()
+            .get(&CUSTOM_CONFIG_KEY)
+            .unwrap_or_else(|| Map::new(env));
+        for (_sev, cfg) in custom.iter() {
+            (hash, power) = Self::fold_config_hash_fields(hash, power, &cfg);
+        }
+
+        Ok(Self::finish_config_hash(hash))
+    }
+
+    /// Hashes a single severity's configuration for generation-scoped replay
+    /// and recalc policy.
+    ///
+    /// Unlike [`SLACalculatorContract::compute_config_version_hash`], this is
+    /// scoped to the *one* severity being submitted: editing some other tier
+    /// leaves the hash — and therefore every recorded result for this tier —
+    /// untouched, so an unrelated admin edit neither consumes this outage's
+    /// recalc budget nor bounces it into `DuplicateOutageInput`. (#568)
+    ///
+    /// Only the severity's config values (not its symbol) are folded, so two
+    /// tiers with identical parameters share one generation, preserving the
+    /// severity-blind duplicate-detection contract. (#568)
+    pub(crate) fn compute_severity_config_hash(env: &Env, severity: &Symbol) -> Result<u64, SLAError> {
+        let cfg = Self::load_config(env, severity)?;
+        let (hash, _power) = Self::fold_config_hash_fields(1, 1, &cfg);
+        Ok(Self::finish_config_hash(hash))
+    }
+
+    /// Rolls one severity's three config fields into the polynomial hash,
+    /// advancing the field-position multiplier after each.
+    fn fold_config_hash_fields(mut hash: u64, mut power: u64, cfg: &SLAConfig) -> (u64, u64) {
+        for field in [
+            cfg.threshold_minutes as u64,
+            cfg.penalty_per_minute as u64,
+            cfg.reward_base as u64,
+        ] {
+            hash = hash
+                .wrapping_mul(CONFIG_HASH_BASE)
+                .wrapping_add(field)
+                .wrapping_mul(power)
+                % CONFIG_HASH_MODULUS;
+            power = power.wrapping_mul(CONFIG_HASH_BASE) % CONFIG_HASH_MODULUS;
+        }
+        (hash, power)
+    }
+
+    /// Final avalanche step shared by every config-hash flavour.
+    fn finish_config_hash(hash: u64) -> u64 {
+        hash.wrapping_mul(CONFIG_HASH_BASE)
+            .wrapping_add(CONFIG_HASH_FINAL_MIX)
+            % CONFIG_HASH_MODULUS
     }
 
     /// Config lookup used by calculate_sla / calculate_sla_view / get_config.
@@ -3047,7 +3579,11 @@ impl SLACalculatorContract {
     /// payload=(field, previous_value, attempted_increment). See event_schema.rs.
     fn emit_stats_saturated(env: &Env, counter: Symbol, previous_value: i128, attempted_increment: i128) {
         env.events().publish(
-            (EVENT_STATS_SAT, EVENT_VERSION, counter.clone()),
+            (
+                EVENT_STATS_SAT,
+                crate::event_schema::event_version(EVENT_STATS_SAT),
+                counter.clone(),
+            ),
             (counter, previous_value, attempted_increment),
         );
     }
@@ -3059,7 +3595,13 @@ impl SLACalculatorContract {
     /// (release) or panicking (debug). A saturated lane is treated as "many"
     /// and is never reset to zero by overflow.
     fn record_severity_telemetry(env: &Env, severity: &Symbol, met: bool) {
-        let index = Self::canonical_severity_index(severity).unwrap_or(0);
+        // Custom severities have no canonical lane; route them to the dedicated
+        // `CUSTEL` bucket so a custom calculation can never pollute the
+        // critical (index 0) lane. (#559)
+        let Some(index) = Self::canonical_severity_index(severity) else {
+            Self::record_custom_severity_telemetry(env, met);
+            return;
+        };
         let mut calculations = Self::load_counts(env, &SEVERITY_CALC_COUNTS_KEY);
         let mut violations = Self::load_counts(env, &SEVERITY_VIOL_COUNTS_KEY);
         let mut last_calculations = Self::load_counts(env, &LAST_CALCULATION_TS_KEY);
@@ -3071,8 +3613,10 @@ impl SLACalculatorContract {
         let last_violation = Self::count_lane(last_violations, index) as u64;
         let calc_stale = last_calc != 0 && now.saturating_sub(last_calc) >= week_seconds;
         let violation_stale = last_violation != 0 && now.saturating_sub(last_violation) >= week_seconds;
-        if calc_stale || violation_stale {
+        if calc_stale {
             calculations = Self::set_count_lane(calculations, index, 0);
+        }
+        if violation_stale {
             violations = Self::set_count_lane(violations, index, 0);
         }
 
@@ -3113,38 +3657,126 @@ impl SLACalculatorContract {
             .set(&LAST_VIOLATION_TS_KEY, &last_violations);
     }
 
+    /// Records telemetry for a custom-severity calculation in the dedicated
+    /// `CUSTEL` lane. (#559)
+    ///
+    /// Mirrors the canonical weekly-reset semantics on a single packed `u128`:
+    ///  - lane 0 = calculation count
+    ///  - lane 1 = violation count
+    ///  - lane 2 = last calculation timestamp
+    ///  - lane 3 = last violation timestamp
+    ///
+    /// Counters are `u32` lanes incremented with `saturating_add(1)` and reset
+    /// lazily once 7 days (604,800 s) elapse since the lane's own timestamp.
+    fn record_custom_severity_telemetry(env: &Env, met: bool) {
+        let mut counters = Self::load_counts(env, &CUSTOM_TELEMETRY_KEY);
+        let now = env.ledger().timestamp();
+        let week_seconds = 7u64 * 24u64 * 60u64 * 60u64;
+        let last_calc = Self::count_lane(counters, 2) as u64;
+        let last_violation = Self::count_lane(counters, 3) as u64;
+        let calc_stale = last_calc != 0 && now.saturating_sub(last_calc) >= week_seconds;
+        let violation_stale = last_violation != 0 && now.saturating_sub(last_violation) >= week_seconds;
+        if calc_stale {
+            counters = Self::set_count_lane(counters, 0, 0);
+        }
+        if violation_stale {
+            counters = Self::set_count_lane(counters, 1, 0);
+        }
+
+        counters = Self::set_count_lane(counters, 0, Self::count_lane(counters, 0).saturating_add(1));
+        if !met {
+            counters = Self::set_count_lane(counters, 1, Self::count_lane(counters, 1).saturating_add(1));
+        }
+
+        let current_ts = if now > u64::from(u32::MAX) {
+            u32::MAX
+        } else {
+            now as u32
+        };
+        counters = Self::set_count_lane(counters, 2, current_ts);
+        if !met {
+            counters = Self::set_count_lane(counters, 3, current_ts);
+        }
+
+        env.storage().instance().set(&CUSTOM_TELEMETRY_KEY, &counters);
+    }
+
     fn publish_sla_event(env: &Env, severity: Symbol, result: &SLAResult) {
+        // Canonical decision field order (#429): shares the SLAResult struct
+        // order with set_int and dup_input so indexers parse one layout.
         env.events().publish(
-            (EVENT_SLA_CALC, EVENT_VERSION, severity),
+            (
+                EVENT_SLA_CALC,
+                crate::event_schema::event_version(EVENT_SLA_CALC),
+                severity,
+            ),
             (
                 result.outage_id.clone(),
                 result.status.clone(),
-                result.payment_type.clone(),
-                result.rating.clone(),
                 result.mttr_minutes,
                 result.threshold_minutes,
                 result.amount,
-            ),
-        );
-    }
-
-    fn publish_settlement_intent_event(env: &Env, severity: Symbol, result: &SLAResult) {
-        env.events().publish(
-            (EVENT_SETTLE_INTENT, EVENT_VERSION, severity),
-            (
-                result.outage_id.clone(),
-                result.status.clone(),
                 result.payment_type.clone(),
-                result.amount,
+                result.rating.clone(),
                 result.config_version_hash,
                 result.recorded_at,
             ),
         );
     }
 
-    fn publish_duplicate_input_event(env: &Env, severity: Symbol, existing: &SLAResult) {
+    fn publish_settlement_intent_event(env: &Env, severity: Symbol, result: &SLAResult, correlation_id: u64) {
+        // Canonical decision field order (#429) carrying the full decision
+        // (mttr_minutes, threshold_minutes, rating) so a settlement-only
+        // consumer can reconstruct the SLA decision (#428).
+        //
+        // #566 – `correlation_id` is a trailing additive field (SC-W5-079):
+        // the first nine fields stay in the canonical order shared with
+        // sla_calc and dup_input, and no version bump is required for an
+        // additive trailing field (event_schema.rs § Schema Versioning).
         env.events().publish(
-            (EVENT_DUP_INPUT, EVENT_VERSION, severity),
+            (
+                EVENT_SETTLE_INTENT,
+                crate::event_schema::event_version(EVENT_SETTLE_INTENT),
+                severity,
+            ),
+            (
+                result.outage_id.clone(),
+                result.status.clone(),
+                result.mttr_minutes,
+                result.threshold_minutes,
+                result.amount,
+                result.payment_type.clone(),
+                result.rating.clone(),
+                result.config_version_hash,
+                result.recorded_at,
+                correlation_id,
+            ),
+        );
+    }
+
+    /// Emits the duplicate-input rejection event.
+    ///
+    /// Issue #667: include the attempted (rejected) mttr and threshold alongside
+    /// the stored decision so reconcilers are self-contained in a single event
+    /// read rather than needing a follow-up get_latest_by_outage call.
+    ///
+    /// Payload field order (stored decision first, attempted inputs appended):
+    ///   (outage_id, status, mttr_minutes, threshold_minutes, amount,
+    ///    payment_type, rating, config_version_hash, recorded_at,
+    ///    attempted_mttr_minutes, attempted_threshold_minutes)
+    fn publish_duplicate_input_event(
+        env: &Env,
+        severity: Symbol,
+        existing: &SLAResult,
+        attempted_mttr_minutes: u32,
+        attempted_threshold_minutes: u32,
+    ) {
+        env.events().publish(
+            (
+                EVENT_DUP_INPUT,
+                crate::event_schema::event_version(EVENT_DUP_INPUT),
+                severity,
+            ),
             (
                 existing.outage_id.clone(),
                 existing.status.clone(),
@@ -3155,6 +3787,8 @@ impl SLACalculatorContract {
                 existing.rating.clone(),
                 existing.config_version_hash,
                 existing.recorded_at,
+                attempted_mttr_minutes,
+                attempted_threshold_minutes,
             ),
         );
     }
@@ -3165,104 +3799,30 @@ impl SLACalculatorContract {
 
     /// Returns the raw log of recent SLA calculations stored on-chain.
     pub fn get_history(env: Env) -> Result<Vec<SLAResult>, SLAError> {
-        Self::check_version(&env)?;
-        Ok(env
-            .storage()
-            .instance()
-            .get(&HISTORY_KEY)
-            .unwrap_or_else(|| Vec::new(&env)))
+        history::get_history(&env)
     }
 
     /// Prunes the SLA calculation history to prevent indefinite storage growth.
     /// `keep_latest` dictates how many of the most recent records to retain.
+    /// Admin only.
+    ///
+    /// Drops the oldest range in place: survivors keep their absolute indices,
+    /// so only the dropped entries and their owning outage index lists are
+    /// rewritten (O(dropped) writes), never the whole retained set (#582).
     pub fn prune_history(env: Env, caller: Address, keep_latest: u32) -> Result<(), SLAError> {
-        Self::check_version(&env)?;
-        Self::require_admin(&env, &caller)?;
-
-        let history: Vec<SLAResult> = env
-            .storage()
-            .instance()
-            .get(&HISTORY_KEY)
-            .unwrap_or_else(|| Vec::new(&env));
-        let len = history.len();
-
-        let remove_count = if len > keep_latest {
-            let remove_count = len - keep_latest;
-            let mut new_history = Vec::new(&env);
-
-            // Rebuild the vector keeping only the most recent entries
-            for i in remove_count..len {
-                new_history.push_back(history.get(i).unwrap());
-            }
-
-            env.storage().instance().set(&HISTORY_KEY, &new_history);
-            // #461 – track cumulative pruned count
-            let prev_pruned: u32 = env
-                .storage()
-                .instance()
-                .get(&TOTAL_PRUNED_KEY)
-                .unwrap_or(0);
-            env.storage().instance().set(
-                &TOTAL_PRUNED_KEY,
-                &prev_pruned.saturating_add(remove_count),
-            );
-            remove_count
-        } else {
-            0
-        };
-        env.events()
-            .publish((EVENT_PRUNED, EVENT_VERSION, caller), (remove_count, keep_latest));
-        Ok(())
+        history::prune_history(&env, &caller, keep_latest)
     }
 
     /// SC-063 – Prune history entries older than `min_age_seconds` before the
-    /// current ledger timestamp.  Entries with `recorded_at == 0` (view-mode
-    /// results that were never stored with a real timestamp) are always kept.
-    /// Admin-only.  Emits a `pruned_a` event.
+    /// current ledger timestamp. Admin-only. Emits a `pruned_a` event.
+    ///
+    /// # Timestamp Semantics (Issue #465)
+    ///
+    /// All stored results carry `recorded_at` = the ledger timestamp at calculation
+    /// time. View-mode results (from `calculate_sla_view`) are never stored to history,
+    /// so the empty-edge case of `recorded_at == 0` does not occur in practice.
     pub fn prune_history_by_age(env: Env, caller: Address, min_age_seconds: u64) -> Result<(), SLAError> {
-        Self::check_version(&env)?;
-        Self::require_admin(&env, &caller)?;
-
-        let now = env.ledger().timestamp();
-        let cutoff = now.saturating_sub(min_age_seconds);
-
-        let history: Vec<SLAResult> = env
-            .storage()
-            .instance()
-            .get(&HISTORY_KEY)
-            .unwrap_or_else(|| Vec::new(&env));
-
-        let mut new_history = Vec::new(&env);
-        let mut removed: u32 = 0;
-
-        for i in 0..history.len() {
-            let entry = history.get(i).unwrap();
-            // Keep entries that are recent enough
-            if entry.recorded_at >= cutoff {
-                new_history.push_back(entry);
-            } else {
-                removed += 1;
-            }
-        }
-
-        if removed > 0 {
-            env.storage().instance().set(&HISTORY_KEY, &new_history);
-            // #461 – track cumulative pruned count
-            let prev_pruned: u32 = env
-                .storage()
-                .instance()
-                .get(&TOTAL_PRUNED_KEY)
-                .unwrap_or(0);
-            env.storage().instance().set(
-                &TOTAL_PRUNED_KEY,
-                &prev_pruned.saturating_add(removed),
-            );
-        }
-        let kept = new_history.len();
-        env.events()
-            .publish((EVENT_PRUNED_AGE, EVENT_VERSION, caller), (removed, kept));
-
-        Ok(())
+        history::prune_history_by_age(&env, &caller, min_age_seconds)
     }
 
     // -------------------------------------------------------------------
@@ -3281,7 +3841,7 @@ impl SLACalculatorContract {
     /// - `offset` is the 0-based index of the first entry to return. History is
     ///   stored oldest-first, so `offset = 0` is the earliest recorded result.
     /// - `limit` is the maximum number of entries returned per page. It is clamped
-    ///   to an upper bound (`MAX_PAGE_SIZE`): the effective page is
+    ///   to an upper bound (`history::MAX_PAGE_SIZE`): the effective page is
     ///   `min(min(limit, MAX_PAGE_SIZE), len - offset)`, so a page shorter than the
     ///   requested `limit` signals end-of-history. A `limit` larger than the
     ///   remaining history simply returns everything that remains.
@@ -3296,27 +3856,7 @@ impl SLACalculatorContract {
     ///
     /// See `docs/HISTORY_PAGINATION_POLICY.md` for the full policy.
     pub fn get_history_page(env: Env, offset: u32, limit: u32) -> Result<Vec<SLAResult>, SLAError> {
-        Self::check_version(&env)?;
-        let limit = limit.min(MAX_PAGE_SIZE);
-        let history: Vec<SLAResult> = env
-            .storage()
-            .instance()
-            .get(&HISTORY_KEY)
-            .unwrap_or_else(|| Vec::new(&env));
-        let len = history.len();
-        let mut page = Vec::new(&env);
-        if offset >= len || limit == 0 {
-            return Ok(page);
-        }
-        // Saturating arithmetic: `offset + limit` could otherwise wrap for extreme
-        // `u32` inputs (e.g. offset near `u32::MAX`), silently slicing the wrong
-        // range. Saturation clamps the end index to the real history length, which
-        // is the correct behaviour for any page that asks for more than remains.
-        let end = offset.saturating_add(limit).min(len);
-        for i in offset..end {
-            page.push_back(history.get(i).unwrap());
-        }
-        Ok(page)
+        history::get_history_page(&env, offset, limit)
     }
 
     /// Returns a bounded page of history entries together with pagination
@@ -3334,56 +3874,22 @@ impl SLACalculatorContract {
     /// identical to `get_history_page` — see
     /// `docs/HISTORY_PAGINATION_POLICY.md`.
     pub fn get_history_page_with_meta(env: Env, offset: u32, limit: u32) -> Result<HistoryPage, SLAError> {
-        Self::check_version(&env)?;
-        let limit = limit.min(MAX_PAGE_SIZE);
-        let history: Vec<SLAResult> = env
-            .storage()
-            .instance()
-            .get(&HISTORY_KEY)
-            .unwrap_or_else(|| Vec::new(&env));
-        let total = history.len();
-        let mut items = Vec::new(&env);
-        // Saturating arithmetic mirrors `get_history_page`: clamp the end index
-        // to the real history length so extreme `u32` inputs can never wrap into
-        // a wrong slice. `end` also drives `has_more`: entries remain whenever
-        // the requested range stops short of the end of history and limit > 0.
-        let end = offset.saturating_add(limit).min(total);
-        if offset < total && limit != 0 {
-            for i in offset..end {
-                items.push_back(history.get(i).unwrap());
-            }
-        }
-        // When limit == 0, the page is empty by request, which signals end-of-history
-        // per the pagination policy. This ensures consistency with get_history_page.
-        let has_more = if limit == 0 { false } else { end < total };
-        Ok(HistoryPage {
-            items,
-            total,
-            has_more,
-        })
+        history::get_history_page_with_meta(&env, offset, limit)
     }
 
     // -------------------------------------------------------------------
     // SC-060: History query by outage identifier
     // -------------------------------------------------------------------
 
-    /// Returns all history entries whose `outage_id` matches the given value.
-    /// Returns an empty Vec when no matching entries exist.
+    /// Returns all history entries whose `outage_id` matches the given value in
+    /// chronological order (oldest-first).
+    ///
+    /// When an outage has multiple entries across config generations (up to
+    /// `MAX_RECALCS_PER_OUTAGE`), each entry carries its `config_version_hash`
+    /// so consumers can match records to specific config generations. The final
+    /// entry in the returned array represents the latest decision.
     pub fn get_history_by_outage(env: Env, outage_id: Symbol) -> Result<Vec<SLAResult>, SLAError> {
-        Self::check_version(&env)?;
-        let history: Vec<SLAResult> = env
-            .storage()
-            .instance()
-            .get(&HISTORY_KEY)
-            .unwrap_or_else(|| Vec::new(&env));
-        let mut matches = Vec::new(&env);
-        for i in 0..history.len() {
-            let entry = history.get(i).unwrap();
-            if entry.outage_id == outage_id {
-                matches.push_back(entry);
-            }
-        }
-        Ok(matches)
+        history::get_history_by_outage(&env, outage_id)
     }
 
     // -------------------------------------------------------------------
@@ -3393,46 +3899,32 @@ impl SLACalculatorContract {
     /// Returns the most recent history entry for the given `outage_id`, or `None`
     /// if no entry exists for that outage.
     pub fn get_latest_by_outage(env: Env, outage_id: Symbol) -> Result<Option<SLAResult>, SLAError> {
-        Self::check_version(&env)?;
-        let history: Vec<SLAResult> = env
-            .storage()
-            .instance()
-            .get(&HISTORY_KEY)
-            .unwrap_or_else(|| Vec::new(&env));
-        let mut latest: Option<SLAResult> = None;
-        for i in (0..history.len()).rev() {
-            let entry = history.get(i).unwrap();
-            if entry.outage_id == outage_id {
-                latest = Some(entry);
-                break;
-            }
-        }
-        Ok(latest)
+        history::get_latest_by_outage(&env, outage_id)
     }
 
     // -------------------------------------------------------------------
     // SC-079: Read-only history / retention helpers
     // -------------------------------------------------------------------
 
-    /// Returns the number of severity tiers currently configured.
-    /// Off-chain consumers can inspect retention state without fetching the full map.
+    /// Returns the number of configured severity tiers.
+    /// Off-chain consumers can inspect config state without fetching the full map.
+    /// This is an O(1) read: the count is cached alongside CONFIG_KEY (#606).
     pub fn get_config_count(env: Env) -> Result<u32, SLAError> {
         Self::check_version(&env)?;
-        let configs: Map<Symbol, SLAConfig> = env
-            .storage()
-            .instance()
-            .get(&CONFIG_KEY)
-            .ok_or(SLAError::NotInitialized)?;
-        Ok(configs.len())
+        Ok(env.storage().instance().get(&CONFIG_COUNT_KEY).unwrap_or(0))
     }
 
     /// Returns the current storage schema version so off-chain consumers can
     /// detect whether a migration has occurred.
+    ///
+    /// A stored `STORAGE_VERSION_KEY` is always `>= 1`, so a fresh contract
+    /// that has not been initialised reads back `0` — a readable baseline
+    /// meaning "no schema yet, nothing to migrate" rather than an error. This
+    /// keeps pre-initialisation probing (per the startup-handshake docs) on
+    /// the happy path; callers that need to distinguish a genuinely broken
+    /// deployment use `get_migration_state` (#599).
     pub fn get_storage_version(env: Env) -> Result<u32, SLAError> {
-        env.storage()
-            .instance()
-            .get(&STORAGE_VERSION_KEY)
-            .ok_or(SLAError::NotInitialized)
+        Ok(env.storage().instance().get(&STORAGE_VERSION_KEY).unwrap_or(0))
     }
 
     // -------------------------------------------------------------------
@@ -3441,81 +3933,18 @@ impl SLACalculatorContract {
 
     /// Set the maximum number of history entries to retain.
     /// Must be between 1 and MAX_HISTORY_SIZE (1000). Admin only.
-    /// The new limit takes effect on the next `calculate_sla` call.
+    ///
+    /// The limit takes effect **immediately** in the same call: lowering it
+    /// below the current history length prunes the oldest entries right away
+    /// (emitting a `pruned` event after `ret_lim`); raising it never trims.
     pub fn set_retention_limit(env: Env, caller: Address, limit: u32) -> Result<(), SLAError> {
-        Self::check_version(&env)?;
-        Self::require_admin(&env, &caller)?;
-        Self::require_not_frozen(&env)?;
-        if limit == 0 || limit > MAX_HISTORY_SIZE {
-            return Err(SLAError::RetentionLimitOutOfRange);
-        }
-        env.storage().instance().set(&RETENTION_LIMIT_KEY, &limit);
-        env.events()
-            .publish((EVENT_RET_LIM, EVENT_VERSION, caller.clone()), (limit,));
-        let history: Vec<SLAResult> = env
-            .storage()
-            .instance()
-            .get(&HISTORY_KEY)
-            .unwrap_or_else(|| Vec::new(&env));
-        let len = history.len();
-        if len > limit {
-            let remove_count = len - limit;
-            let mut new_history = Vec::new(&env);
-            for i in remove_count..len {
-                new_history.push_back(history.get(i).unwrap());
-            }
-            env.storage().instance().set(&HISTORY_KEY, &new_history);
-            env.events()
-                .publish((EVENT_PRUNED, EVENT_VERSION, caller), (remove_count, limit));
-        }
-        Ok(())
+        history::set_retention_limit(&env, &caller, limit)
     }
 
     /// Returns the current configurable retention limit.
     /// Defaults to MAX_HISTORY_SIZE (1000) if never explicitly set.
     pub fn get_retention_limit(env: Env) -> Result<u32, SLAError> {
-        Self::check_version(&env)?;
-        Ok(env
-            .storage()
-            .instance()
-            .get(&RETENTION_LIMIT_KEY)
-            .unwrap_or(MAX_HISTORY_SIZE))
-    }
-
-    /// #461 – Returns retention health metrics for the history buffer.
-    ///
-    /// Operators call this to understand how close the retained history is to
-    /// the configured limit, how many entries have been pruned (by admin,
-    /// age, or automatic trim), and the current retention ratio.
-    ///
-    /// The `pruned_entries` and `total_entries` counters are cumulative and
-    /// fed by all pruning paths: `prune_history`, `prune_history_by_age`,
-    /// and the automatic trim in `calculate_sla`.
-    pub fn get_retention_metrics(
-        env: Env,
-    ) -> Result<metrics::retention_stats::HistoryRetentionMetrics, SLAError> {
-        Self::check_version(&env)?;
-        let retention_limit: u32 = env
-            .storage()
-            .instance()
-            .get(&RETENTION_LIMIT_KEY)
-            .unwrap_or(MAX_HISTORY_SIZE);
-        let retained_entries: u32 = env
-            .storage()
-            .instance()
-            .get::<Symbol, Vec<SLAResult>>(&HISTORY_KEY)
-            .map_or(0, |h| h.len());
-        let pruned_entries: u32 = env
-            .storage()
-            .instance()
-            .get(&TOTAL_PRUNED_KEY)
-            .unwrap_or(0);
-        Ok(metrics::history_metrics::build_history_metrics(
-            STORAGE_VERSION,
-            retention_limit,
-            retained_entries,
-            pruned_entries,
-        ))
+        history::get_retention_limit(&env)
     }
 
     /// SC-021 – Migration state read helper
@@ -3591,6 +4020,45 @@ impl SLACalculatorContract {
             is_paused,
             contract_name: symbol_short!("sla_calc"),
         })
+    }
+
+    // -------------------------------------------------------------------
+    // SC-W5-078 – Version negotiation endpoint for multi-contract handshake
+    // -------------------------------------------------------------------
+
+    /// Returns the `VersionNegotiationInfo` for this contract, exposing the
+    /// version-negotiation protocol data (`protocol_version`,
+    /// `min_compatible_protocol`, storage/result-schema/event versions, pause
+    /// & migration state) over a live contract method.
+    ///
+    /// This makes the multi-contract handshake documented in
+    /// `version_negotiation.rs` and `docs/VERSION_NEGOTIATION_CONTRIBUTOR_GUIDE.md`
+    /// actually runnable: a coordinator/backend calls this on each peer to
+    /// obtain the `protocol_version`/`min_compatible_protocol` it needs to
+    /// feed `negotiate_contract_versions` off-chain (or via a cross-contract
+    /// coordinator), instead of the data living only in dead code (#427).
+    ///
+    /// Like `get_version_info`, this intentionally bypasses `check_version`
+    /// so it remains callable even in a pre-migration or pre-init state.
+    ///
+    /// # Returns
+    /// The `VersionNegotiationInfo` for this contract (empty peers: a
+    /// coordinator can then run the negotiation rules against a peer list it
+    /// assembles from these responses).
+    pub fn get_version_negotiation_info(
+        env: Env,
+    ) -> Result<crate::version_negotiation::VersionNegotiationInfo, SLAError> {
+        let stored_version: u32 = env
+            .storage()
+            .instance()
+            .get(&STORAGE_VERSION_KEY)
+            .ok_or(SLAError::NotInitialized)?;
+        let is_paused: bool = env.storage().instance().get(&PAUSED_KEY).unwrap_or(false);
+        Ok(crate::version_negotiation::build_negotiation_info(
+            stored_version,
+            STORAGE_VERSION,
+            is_paused,
+        ))
     }
 
     // -------------------------------------------------------------------

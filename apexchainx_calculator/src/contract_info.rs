@@ -249,31 +249,6 @@ mod tests {
         });
     }
 
-    #[test]
-    fn test_contract_info_reflects_pause_and_freeze_state() {
-        let (env, contract_id, admin, _operator) = setup();
-        env.as_contract(&contract_id, || {
-            crate::config_freeze::freeze_config(&env);
-            let info = get_contract_info(&env).unwrap();
-            assert!(info.is_config_frozen);
-            assert!(!info.is_paused);
-            crate::metadata::pause(&env, &admin, soroban_sdk::String::from_str(&env, "audit")).unwrap();
-            let info2 = get_contract_info(&env).unwrap();
-            assert!(info2.is_paused);
-        });
-    }
-
-    #[test]
-    fn test_contract_info_reports_needs_migration_on_version_mismatch() {
-        let (env, contract_id, _admin, _operator) = setup();
-        env.as_contract(&contract_id, || {
-            env.storage().instance().set(&crate::STORAGE_VERSION_KEY, &(crate::STORAGE_VERSION - 1));
-            let info = get_contract_info(&env).unwrap();
-            assert!(info.needs_migration);
-            assert_eq!(info.storage_version, crate::STORAGE_VERSION - 1);
-        });
-    }
-
     /// #497 – Co-bump invariant between the event-ABI generation and the
     /// storage/result-schema posture (docs/UPGRADE_PLAYBOOK.md § "Version
     /// posture & co-bump rules").

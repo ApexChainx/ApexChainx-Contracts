@@ -99,7 +99,7 @@
                   "symbol": "high"
                 },
                 {
-                  "u32": 20
+                  "u32": 40
                 },
                 {
                   "i128": {
@@ -219,6 +219,14 @@
                             "hi": 0,
                             "lo": 0
                           }
+                        }
+                      },
+                      {
+                        "key": {
+                          "symbol": "CFGCNT"
+                        },
+                        "val": {
+                          "u32": 4
                         }
                       },
                       {
@@ -459,7 +467,7 @@
                             },
                             {
                               "key": {
-                                "u64": 2462820680958370002
+                                "u64": 677420265146487578
                               },
                               "val": {
                                 "map": [
@@ -555,7 +563,7 @@
                                                       "symbol": "threshold_minutes"
                                                     },
                                                     "val": {
-                                                      "u32": 20
+                                                      "u32": 40
                                                     }
                                                   }
                                                 ]
@@ -689,7 +697,7 @@
                             },
                             {
                               "key": {
-                                "u64": 7781496645681586169
+                                "u64": 8307085942633400831
                               },
                               "val": {
                                 "map": [
@@ -785,7 +793,7 @@
                                                       "symbol": "threshold_minutes"
                                                     },
                                                     "val": {
-                                                      "u32": 20
+                                                      "u32": 40
                                                     }
                                                   }
                                                 ]
@@ -998,7 +1006,7 @@
                                       "symbol": "threshold_minutes"
                                     },
                                     "val": {
-                                      "u32": 20
+                                      "u32": 40
                                     }
                                   }
                                 ]
@@ -1087,10 +1095,34 @@
                       },
                       {
                         "key": {
-                          "symbol": "HIST"
+                          "symbol": "CUSTCFG"
                         },
                         "val": {
-                          "vec": []
+                          "map": []
+                        }
+                      },
+                      {
+                        "key": {
+                          "symbol": "HISTH"
+                        },
+                        "val": {
+                          "u32": 0
+                        }
+                      },
+                      {
+                        "key": {
+                          "symbol": "HISTLEN"
+                        },
+                        "val": {
+                          "u32": 0
+                        }
+                      },
+                      {
+                        "key": {
+                          "symbol": "HISTT"
+                        },
+                        "val": {
+                          "u32": 0
                         }
                       },
                       {
@@ -1099,6 +1131,14 @@
                         },
                         "val": {
                           "u32": 0
+                        }
+                      },
+                      {
+                        "key": {
+                          "symbol": "LCFGUPDA"
+                        },
+                        "val": {
+                          "address": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFCT4"
                         }
                       },
                       {
@@ -1169,7 +1209,7 @@
                           "symbol": "VER"
                         },
                         "val": {
-                          "u32": 1
+                          "u32": 5
                         }
                       },
                       {
@@ -1585,7 +1625,7 @@
                   "symbol": "high"
                 },
                 {
-                  "u32": 20
+                  "u32": 40
                 },
                 {
                   "i128": {
@@ -1627,7 +1667,7 @@
             "data": {
               "vec": [
                 {
-                  "u32": 20
+                  "u32": 40
                 },
                 {
                   "i128": {

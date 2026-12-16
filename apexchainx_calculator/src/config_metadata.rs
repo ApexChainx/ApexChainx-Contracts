@@ -127,6 +127,39 @@ mod tests {
         });
     }
 
+    /// #671 – the actor snapshot is overwritten by later updates, so the
+    /// metadata always reflects the most recent configuration change.
+    #[test]
+    fn test_actor_is_overwritten_by_later_update() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, SLACalculatorContract);
+        let first = Address::generate(&env);
+        let second = Address::generate(&env);
+        env.as_contract(&contract_id, || {
+            record_config_update(&env, &first);
+            record_config_update(&env, &second);
+            let (_, actor) = get_last_config_update(&env).expect("update must be recorded");
+            assert_eq!(actor, Some(second), "latest actor must win");
+        });
+    }
+
+    /// #671 – a sequence recorded without an actor (pre-v4 shape, simulated
+    /// here by removing the actor key) must decode as `actor: None` rather
+    /// than failing or reporting a zero address.
+    #[test]
+    fn test_actor_absent_decodes_as_none() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, SLACalculatorContract);
+        let admin = Address::generate(&env);
+        env.as_contract(&contract_id, || {
+            record_config_update(&env, &admin);
+            env.storage().instance().remove(&LCFG_UPD_ACTOR_KEY);
+            let (ledger, actor) = get_last_config_update(&env).expect("sequence must survive");
+            assert_eq!(ledger, env.ledger().sequence());
+            assert_eq!(actor, None, "missing actor key must decode as None");
+        });
+    }
+
     #[test]
     fn test_legacy_sequence_recording_has_no_actor() {
         let env = Env::default();

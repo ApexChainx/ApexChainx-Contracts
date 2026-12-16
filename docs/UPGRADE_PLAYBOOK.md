@@ -147,13 +147,16 @@ pub fn migrate(env: Env, caller: Address) -> Result<(), SLAError>
 6. After all steps, verifies `current == STORAGE_VERSION`
 7. Emits a `migrate_done` event with `(old_version, new_version)`
 
-**Current migration path (as of v1):**
+**Current migration path (as of v4):**
 
 | Step | From | To | Action |
 |------|------|----|--------|
 | v0→v1 | `0` | `1` | Calls `init_missing_storage_defaults()` to populate any missing keys (PAUSED, STATS, history, config, custom config) and stamps `STORAGE_VERSION = 1` |
+| v1→v2 | `1` | `2` | Backfills `HISTORY_LEN` from the stored history vector (#463) |
+| v2→v3 | `2` | `3` | Converts the legacy `HIST` vector to the sharded layout (`HISTE`/`HISTI`/`HISTH`/`HISTT`, #580/#581/#582) and backfills `CFGCNT` (#606) |
+| v3→v4 | `3` | `4` | Adds `LCFGUPDA` (config-update actor attribution, #671). No data backfill: pre-v4 update sequences report `actor: None` until the next config change |
 
-Future upgrades will add new arms (e.g., `v1→v2`) as commented placeholders
+Future upgrades will add new arms (e.g., `v4→v5`) as commented placeholders
 in `lib.rs`.
 
 ### 4.2 Expected Errors
@@ -325,11 +328,51 @@ reversibility of each step in the upgrade history log (§8).
 
 ---
 
+## 6.5 Version Posture & Co-Bump Rules (#497)
+
+The contract exposes a multi-surface version posture through
+[`get_contract_info`](../apexchainx_calculator/src/contract_info.rs):
+
+| Surface | Field | Source |
+|---------|-------|--------|
+| Contract release | `contract_version` | Derived from `CARGO_PKG_VERSION` (dots → underscores) |
+| Storage schema | `storage_version` | `STORAGE_VERSION` in `lib.rs` |
+| Result encoding | `result_schema_version` | `RESULT_SCHEMA_VERSION` in `lib.rs` |
+| Event ABI | `event_version` | `event_schema::EVENT_VERSION` |
+| Per-outage recalc cap | `max_recalcs_per_outage` | `MAX_RECALCS_PER_OUTAGE` in `lib.rs` |
+
+These surfaces evolve independently, but **breaking event changes are
+coordinated releases**. Bumping the event ABI generation (`EVENT_VERSION`
+`"v1" → "v2"` **and** `EVENT_ABI_GENERATION` `1 → 2`, in the same commit)
+MUST be accompanied by:
+
+1. A `STORAGE_VERSION` / `RESULT_SCHEMA_VERSION` at least the value in
+   `event_schema::EVENT_ABI_TO_SCHEMA_VERSION` for that generation. A breaking
+   event change can never ship on an unchanged storage schema or unchanged
+   result schema.
+2. A documented release note in `CHANGELOG.md` under `[Unreleased]` describing
+   the event-ABI change and its consumer impact.
+3. An update to the event payload schemas in `event_schema.rs` and to
+   `docs/CONTRACT_SHAPE_CHANGE_CHECKLIST.md`.
+
+### Enforcement
+
+- `contract_info::test_event_abi_cobump_invariant` fails CI if the current
+  generation's schema requirement is not met.
+- `contract_status`-type consumers should check `get_contract_info()` once at
+  startup and treat `event_version` + `result_schema_version` + `storage_version`
+  as a single compatibility tuple that must all match the backend's parser.
+- The recalculation cap is exported on the same object as
+  `max_recalcs_per_outage` (source: `MAX_RECALCS_PER_OUTAGE`), so the cap a
+  backend assumes always comes from the deployed binary, never a doc copy (#596).
+
+---
+
 ## 7. Code References
 
 | Concept | Location | Description |
 |---------|----------|-------------|
-| `STORAGE_VERSION` constant | [`apexchainx_calculator/src/lib.rs`](../apexchainx_calculator/src/lib.rs) | The version this binary expects (currently `1`) |
+| `STORAGE_VERSION` constant | [`apexchainx_calculator/src/lib.rs`](../apexchainx_calculator/src/lib.rs) | The version this binary expects (currently `2`) |
 | `STORAGE_VERSION_KEY` | `lib.rs` | On-chain storage key `VER` |
 | `migrate()` entrypoint | `lib.rs` | Admin-gated migration harness with sequential step application |
 | `init_missing_storage_defaults()` | `lib.rs` | Idempotent initialisation of missing keys for v0→v1 migration |
@@ -343,6 +386,9 @@ reversibility of each step in the upgrade history log (§8).
 | `negotiate_contract_versions()` | `version_negotiation.rs` | Cross-contract version compatibility negotiation |
 | `classifyVersion()` | [`ts/upgradeGuardTests.ts`](../ts/upgradeGuardTests.ts) | TypeScript reference implementation of version classification |
 | `assertRollbackInvariant()` | `upgradeGuardTests.ts` | Enforces monotonic version progression |
+| `EVENT_VERSION` / `EVENT_ABI_GENERATION` | [`event_schema.rs`](../apexchainx_calculator/src/event_schema.rs) | Event-ABI version symbol & numeric generation (#497) |
+| `EVENT_ABI_TO_SCHEMA_VERSION` | `event_schema.rs` | Required schema posture per event-ABI generation (#497) |
+| `test_event_abi_cobump_invariant` | [`contract_info.rs`](../apexchainx_calculator/src/contract_info.rs) | Enforces the co-bump rule (#497) |
 | Cross-Contract Deployment Checklist | [`docs/CROSS_CONTRACT_DEPLOYMENT_CHECKLIST.md`](CROSS_CONTRACT_DEPLOYMENT_CHECKLIST.md) | Pre/post-deployment compatibility verification |
 | Contract API Compatibility | [`docs/CONTRACT_API_COMPATIBILITY.md`](CONTRACT_API_COMPATIBILITY.md) | Stable API signature specification for backend consumers |
 
