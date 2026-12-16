@@ -100,3 +100,32 @@ mod tests {
         });
     }
 }
+
+    #[test]
+    fn test_migration_guard_detects_newer_and_older_versions() {
+        let env = Env::default();
+        let cid = env.register_contract(None, crate::SLACalculatorContract);
+        env.as_contract(&cid, || {
+            env.storage().instance().set(&STORAGE_VERSION_KEY, &(STORAGE_VERSION - 1));
+            assert!(!is_migration_complete(&env));
+            assert_eq!(read_storage_version(&env), Some(STORAGE_VERSION - 1));
+
+            env.storage().instance().set(&STORAGE_VERSION_KEY, &(STORAGE_VERSION + 1));
+            assert!(!is_migration_complete(&env));
+            assert_eq!(read_storage_version(&env), Some(STORAGE_VERSION + 1));
+        });
+    }
+
+    #[test]
+    fn test_migration_complete_is_noop_when_already_current() {
+        let env = Env::default();
+        let cid = env.register_contract(None, crate::SLACalculatorContract);
+        env.as_contract(&cid, || {
+            env.storage().instance().set(&STORAGE_VERSION_KEY, &STORAGE_VERSION);
+            let before = read_storage_version(&env);
+            assert!(is_migration_complete(&env));
+            let after = read_storage_version(&env);
+            assert_eq!(before, after);
+        });
+    }
+

@@ -524,6 +524,29 @@ mod tests {
     }
 
     #[test]
+    fn test_negotiate_rejects_storage_version_drift() {
+        let env = Env::default();
+        let our = build_negotiation_info(2, 2, false);
+        let mut peers = Vec::new(&env);
+        peers.push_back(make_info("pay_escro", 1, 1, 1, false, false));
+        let result = negotiate_contract_versions(&env, &our, &peers);
+        assert_eq!(result.outcome, NegotiationOutcome::Incompatible);
+        assert_eq!(result.mismatches.get(0).unwrap().dimension, Symbol::new(&env, "storage"));
+    }
+
+    #[test]
+    fn test_negotiate_rejects_result_schema_drift() {
+        let env = Env::default();
+        let our = build_negotiation_info(1, 1, false);
+        let mut peers = Vec::new(&env);
+        peers.push_back(make_info_full("settle", 1, 1, 1, false, false, crate::RESULT_SCHEMA_VERSION + 1, &crate::event_schema::EVENT_VERSION));
+        let result = negotiate_contract_versions(&env, &our, &peers);
+        assert_eq!(result.outcome, NegotiationOutcome::Incompatible);
+        assert_eq!(result.mismatches.get(0).unwrap().dimension, Symbol::new(&env, "result_schema"));
+    }
+
+
+    #[test]
     fn test_contract_name_symbols_are_distinct() {
         let names = [CONTRACT_SLA_CALC, CONTRACT_PAY_ESCROW, CONTRACT_SETTLEMENT];
         for i in 0..names.len() {
