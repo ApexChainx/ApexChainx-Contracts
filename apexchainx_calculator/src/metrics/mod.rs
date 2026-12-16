@@ -5,5 +5,7 @@
 //!
 //! Metrics are read-only and never modify contract state.
 
+pub mod aggregation;
+pub mod export;
 pub mod history_metrics;
 pub mod retention_stats;

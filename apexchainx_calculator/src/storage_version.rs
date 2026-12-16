@@ -7,11 +7,19 @@
 //!
 //! # Version Lifecycle
 //!
-//! 1. Contract is deployed — `initialize()` stamps `STORAGE_VERSION` (currently 1)
+//! 1. Contract is deployed — `initialize()` stamps `STORAGE_VERSION` (currently 3)
 //! 2. Contract is upgraded — new binary may expect a higher version
 //! 3. `get_migration_state()` reports `needs_migration: true`
 //! 4. Admin calls `migrate()` — storage is transformed and version is bumped
 //! 5. `get_migration_state()` reports `needs_migration: false`
+//!
+//! # Pre-initialisation Reading (#599)
+//!
+//! Before `initialize()` writes `STORAGE_VERSION_KEY` there is no stored
+//! version. `read_storage_version` returns `None` and
+//! `SLACalculatorContract::get_storage_version` returns the baseline `0` (a
+//! "no schema yet" signal for startup probes), while the never-initialised
+//! *migration* state still reports the contract-wide `NotInitialized` posture.
 //!
 //! # Shape-Change Checklist
 //!
@@ -92,3 +100,32 @@ mod tests {
         });
     }
 }
+
+    #[test]
+    fn test_migration_guard_detects_newer_and_older_versions() {
+        let env = Env::default();
+        let cid = env.register_contract(None, crate::SLACalculatorContract);
+        env.as_contract(&cid, || {
+            env.storage().instance().set(&STORAGE_VERSION_KEY, &(STORAGE_VERSION - 1));
+            assert!(!is_migration_complete(&env));
+            assert_eq!(read_storage_version(&env), Some(STORAGE_VERSION - 1));
+
+            env.storage().instance().set(&STORAGE_VERSION_KEY, &(STORAGE_VERSION + 1));
+            assert!(!is_migration_complete(&env));
+            assert_eq!(read_storage_version(&env), Some(STORAGE_VERSION + 1));
+        });
+    }
+
+    #[test]
+    fn test_migration_complete_is_noop_when_already_current() {
+        let env = Env::default();
+        let cid = env.register_contract(None, crate::SLACalculatorContract);
+        env.as_contract(&cid, || {
+            env.storage().instance().set(&STORAGE_VERSION_KEY, &STORAGE_VERSION);
+            let before = read_storage_version(&env);
+            assert!(is_migration_complete(&env));
+            let after = read_storage_version(&env);
+            assert_eq!(before, after);
+        });
+    }
+
