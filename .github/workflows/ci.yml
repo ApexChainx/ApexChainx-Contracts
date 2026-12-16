@@ -51,6 +51,7 @@ jobs:
       - name: WASM no-std compliance check
         working-directory: apexchainx_calculator
         run: |
+          set -o pipefail
           cargo check --target wasm32-unknown-unknown --lib 2>&1 | tee no_std_check.log \
             || (echo "=== no_std compliance check failed: std imports are not allowed in WASM ===" \
                 && cat no_std_check.log && exit 1)
@@ -70,6 +71,7 @@ jobs:
       - name: Cargo check
         working-directory: apexchainx_calculator
         run: |
+          set -o pipefail
           cargo check 2>&1 | tee check.log || (echo "=== Cargo check failed ===" && cat check.log && exit 1)
 
       - name: Format check
@@ -276,6 +278,85 @@ jobs:
 
       - name: Run the TypeScript parity suite
         run: npx tsx --test ts/parity/readSemanticsParity.test.ts
+
+  # Issue #490: Run the orphaned TypeScript property/regression test suite.
+  # These tests assert cross-language parity, simulation reproducibility,
+  # and behavioral invariants that cargo test does not cover.
+  ts-property-tests:
+    name: TS Property Tests (tests/*.test.ts)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install Node dependencies
+        run: npm ci
+
+      - name: Run property/regression test suite
+        run: npx tsx --test tests/*.test.ts
+
+  # Issue #490: Run offchain budget/regression checks (event size, read cost,
+  # governance consistency, metadata). Each script exits non-zero on failure.
+  offchain-checks:
+    name: Offchain Budget Checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install Node dependencies
+        run: npm ci
+
+      - name: Run event-size regression checks
+        run: npx tsx offchain/eventSizeRegression.ts
+
+      - name: Run read-cost regression checks (baseline-gated)
+        run: npx tsx offchain/readCostRegression.ts
+
+      # Issue #614: publish the before/after read-cost measurements so a
+      # regression that sneaks past (or the budget that saved us) is diffable
+      # in the build artifacts instead of living only in the log line.
+      - name: Upload read-cost measurements (before/after)
+        uses: actions/upload-artifact@v4
+        with:
+          name: read-cost-measurements
+          path: offchain/readCostMeasurements.json
+          retention-days: 30
+
+      - name: Upload read-cost baseline
+        uses: actions/upload-artifact@v4
+        with:
+          name: read-cost-baseline
+          path: offchain/readCostBaseline.json
+          retention-days: 30
+
+      - name: Run governance consistency checks
+        run: npx tsx offchain/governanceConsistency.ts
+
+      - name: Run contract metadata checks
+        run: npx tsx offchain/contractMetadata.ts
+
+      # Issue #631: the persistence scenario fixtures must regenerate
+      # deterministically and stay in lockstep with the schema that produces
+      # them. generate-fixtures.ts exits non-zero when the committed
+      # pers-store/fixtures/persistence-fixtures.json is stale, so a schema
+      # change that never reached the fixtures fails this job.
+      - name: Verify persistence scenario fixtures are fresh
+        run: npx tsx pers-store/generate-fixtures.ts
 
   release-tests:
     name: Release Tests (#90)

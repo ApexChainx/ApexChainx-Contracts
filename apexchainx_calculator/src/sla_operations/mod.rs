@@ -37,7 +37,6 @@
 //! - Modify `lib.rs` beyond adding a `pub mod sla_operations;` declaration.
 
 pub mod fixtures;
-pub mod primitives;
 
 #[cfg(test)]
 pub mod tests;
