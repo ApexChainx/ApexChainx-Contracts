@@ -504,6 +504,53 @@ mod tests {
         assert_eq!(overflow_res, Err(OracleError::MathOverflow));
     }
 
+
+    #[test]
+    fn test_oracle_bounds_validation_rejects_out_of_range() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (admin, config) = setup_oracle(&env);
+        let reporter = Address::generate(&env);
+        let contract_id = env.register_contract(None, OracleContract);
+        let client = OracleContractClient::new(&env, &contract_id);
+        client.initialize(&admin, &config);
+        client.add_reporter(&admin, &reporter);
+        let name = Symbol::new(&env, "mttr");
+        let too_low = client.try_submit_metric(&reporter, &name, &5u128, &100u64);
+        let too_high = client.try_submit_metric(&reporter, &name, &2_000_000u128, &100u64);
+        assert_eq!(too_low, Err(Ok(OracleError::ValueOutOfBounds)));
+        assert_eq!(too_high, Err(Ok(OracleError::ValueOutOfBounds)));
+    }
+
+    #[test]
+    fn test_oracle_rejects_stale_timestamp_regression() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (admin, config) = setup_oracle(&env);
+        let reporter = Address::generate(&env);
+        let contract_id = env.register_contract(None, OracleContract);
+        let client = OracleContractClient::new(&env, &contract_id);
+        client.initialize(&admin, &config);
+        client.add_reporter(&admin, &reporter);
+        let name = Symbol::new(&env, "mttr");
+        client.submit_metric(&reporter, &name, &100u128, &200u64);
+        let regressed = client.try_submit_metric(&reporter, &name, &120u128, &199u64);
+        assert_eq!(regressed, Err(Ok(OracleError::TimestampRegression)));
+    }
+
+    #[test]
+    fn test_oracle_unauthorized_reporter_rejected() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (admin, config) = setup_oracle(&env);
+        let stranger = Address::generate(&env);
+        let contract_id = env.register_contract(None, OracleContract);
+        let client = OracleContractClient::new(&env, &contract_id);
+        client.initialize(&admin, &config);
+        let name = Symbol::new(&env, "mttr");
+        let res = client.try_submit_metric(&stranger, &name, &100u128, &10u64);
+        assert_eq!(res, Err(Ok(OracleError::ReporterNotAuthorized)));
+    }
     // -------------------------------------------------------------------
     // #844: Access Control Modifier & Role Tests
     // -------------------------------------------------------------------

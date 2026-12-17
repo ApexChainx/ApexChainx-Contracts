@@ -365,6 +365,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_rent_estimate_is_deterministic_for_same_state() {
+        let (_env, client, _admin, operator) = setup();
+        client.calculate_sla(&operator, &symbol_short!("S1"), &symbol_short!("high"), &10);
+        let a = client.get_rent_estimate();
+        let b = client.get_rent_estimate();
+        assert_eq!(a, b);
+        assert!(a.is_approximation);
+        assert_eq!(a.method, symbol_short!("cap0046"));
+    }
+
+    #[test]
+    fn test_storage_estimate_includes_custom_severity_entries() {
+        let (_env, client, admin, _operator) = setup();
+        let base = client.get_storage_footprint_estimate();
+        client.set_custom_severity(&admin, &symbol_short!("bronze"), &45, &15, &500);
+        let after = client.get_storage_footprint_estimate();
+        assert!(after >= base + super::BYTES_PER_CUSTOM_SEVERITY);
+    }
+
     /// Validate that the measured byte constants are within a reasonable range
     /// of real Soroban serialized sizes. This guards against encoding changes
     /// that would make the constants meaningless.
