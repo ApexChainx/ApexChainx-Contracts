@@ -262,6 +262,26 @@ history (`get_history()`).
 Watch for the `migrate_done` event emitted during migration, and confirm no
 unexpected `stats_sat` or error events follow during the canary calculation.
 
+### 5.8 Verification Commands and Rollback Gates
+
+Run once before the upgrade and once after `migrate()`, then compare:
+
+```bash
+for view in get_migration_state get_config_version_hash get_stats get_contract_info; do
+  stellar contract invoke --id "$CONTRACT_ID" --network testnet --source "$ADMIN" -- "$view"
+done
+```
+
+| Gate | Continue when | Otherwise |
+|------|---------------|-----------|
+| Before deploy | Snapshot saved and `is_paused` is `true` | Stop; nothing has changed yet |
+| New binary live, before `migrate()` | `needs_migration` is `true` | Redeploy the previous binary (§6.2) |
+| After `migrate()` | `needs_migration` is `false`; config hash and stats unchanged | Stay paused and ship a fixed binary |
+| After canary | One `sla_calc` event and one new history entry | Pause again and ship a fixed binary |
+
+Once `migrate()` succeeds the stored version has moved, so the previous binary
+fails with `VersionMismatch`. From then on, fix forward instead of rolling back.
+
 ---
 
 ## 6. Rollback

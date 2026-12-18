@@ -47,3 +47,28 @@ the questions below before marking your PR ready for review.
 | New key, must exist on upgraded contract | Add migration arm + bump `STORAGE_VERSION` |
 | Key renamed | Treat as remove + add; migration arm copies old → new, then clears old |
 | Key removed | Migration arm deletes it; document removal in `CHANGELOG.md` |
+
+---
+
+## Worked example: adding a key
+
+Adding a hypothetical `REGION_KEY` stored as `REGION`, shipped as storage v6:
+
+```rust
+pub(crate) const REGION_KEY: Symbol = symbol_short!("REGION"); // lib.rs
+pub(crate) const STORAGE_VERSION: u32 = 6;                     // was 5
+
+// migrate(), after the v4 -> v5 arm
+if current == 5 {
+    env.storage().instance().set(&REGION_KEY, &symbol_short!("global"));
+    env.storage().instance().set(&STORAGE_VERSION_KEY, &6u32);
+    current = 6;
+}
+```
+
+Then update the collision tests in the same commit:
+
+1. Add `"REGION"` to `storage_key_symbols()` in `api_stability.rs` and raise its count from 28 to 29.
+2. Add a `KEYS_AT_V6` snapshot in `storage_key_invariant_tests.rs` and set `SNAPSHOT_STORAGE_VERSION` to 6.
+3. Add the key to `test_storage_key_namespace_symbols_are_distinct` in `tests.rs`.
+4. Document it in [RESERVED_KEYS_POLICY.md](RESERVED_KEYS_POLICY.md), then run `just test`.
