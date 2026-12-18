@@ -27,6 +27,9 @@ pub struct SLACalculatorContract;
 mod tests;
 
 #[cfg(test)]
+mod storage_key_invariant_tests;
+
+#[cfg(test)]
 mod fuzz_tests;
 
 pub mod api_stability;
@@ -79,9 +82,9 @@ use crate::config_bundle::ConfigBundle;
 // References: Issue numbers track the original feature requirements.
 //
 // MAINTENANCE: When you add a new storage key constant here (or re-export
-// one via `pub use`), you MUST also add it to the collision regression test:
-//   apexchainx_calculator/src/tests.rs
-//   → test_storage_key_namespace_symbols_are_distinct
+// one via `pub use`), add it to
+// `storage_key_invariant_tests::live_storage_key_symbols` so the collision
+// regression test covers it.
 // That test is the sole enforcement mechanism for namespace uniqueness.
 // A missing entry is a silent aliasing bug waiting to happen.
 

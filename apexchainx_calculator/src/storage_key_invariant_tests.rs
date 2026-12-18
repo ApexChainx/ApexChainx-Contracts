@@ -7,7 +7,71 @@
 //! `STORAGE_VERSION` and fails CI when the current set diverges from the
 //! snapshot of that version without also carrying a version bump.
 
-use crate::STORAGE_VERSION;
+use crate::{Symbol, STORAGE_VERSION};
+
+/// Every crate-visible storage key symbol in the calculator contract namespace.
+///
+/// Keep this list in sync when adding a key; the uniqueness test checks the
+/// actual symbols, including keys outside the versioned public ABI snapshot.
+fn live_storage_key_symbols() -> [Symbol; 32] {
+    [
+        crate::ADMIN_KEY,
+        crate::ADMIN_RENOUNCED_KEY,
+        crate::OPERATOR_KEY,
+        crate::PENDING_ADMIN_KEY,
+        crate::PENDING_OP_KEY,
+        crate::PENDING_ADMIN_TS_KEY,
+        crate::PENDING_OP_TS_KEY,
+        crate::CONFIG_KEY,
+        crate::CUSTOM_CONFIG_KEY,
+        crate::CONFIG_REGISTRY_KEY,
+        crate::PAUSED_KEY,
+        crate::PAUSE_INFO_KEY,
+        crate::STATS_KEY,
+        crate::SEVERITY_CALC_COUNTS_KEY,
+        crate::SEVERITY_VIOL_COUNTS_KEY,
+        crate::LAST_CALCULATION_TS_KEY,
+        crate::LAST_VIOLATION_TS_KEY,
+        crate::CUSTOM_TELEMETRY_KEY,
+        crate::HISTORY_KEY,
+        crate::HISTORY_LEN_KEY,
+        crate::HIST_ENTRY_KEY,
+        crate::HIST_INDEX_KEY,
+        crate::HIST_HEAD_KEY,
+        crate::HIST_TAIL_KEY,
+        crate::CONFIG_COUNT_KEY,
+        crate::STORAGE_VERSION_KEY,
+        crate::RETENTION_LIMIT_KEY,
+        crate::TOTAL_PRUNED_KEY,
+        crate::TOTAL_ENTRIES_KEY,
+        crate::LAST_CFG_UPDATE_KEY,
+        crate::LCFG_UPD_ACTOR_KEY,
+        crate::config_bundle::BUNDLE_CACHE_KEY,
+    ]
+}
+
+#[test]
+fn test_all_live_storage_key_constants_are_unique_and_cover_snapshot() {
+    let keys = live_storage_key_symbols();
+    for (i, key) in keys.iter().enumerate() {
+        assert!(
+            keys[..i].iter().all(|previous| previous != key),
+            "storage key collision at index {}: {:?}",
+            i,
+            key
+        );
+    }
+
+    let env = soroban_sdk::Env::default();
+    for name in crate::api_stability::storage_key_symbols() {
+        let snapshot_key = Symbol::new(&env, name);
+        assert!(
+            keys.contains(&snapshot_key),
+            "versioned storage key {:?} has no corresponding live constant",
+            name
+        );
+    }
+}
 
 /// The reserved instance-storage key set pinned to the storage schema as of
 /// `SNAPSHOT_STORAGE_VERSION`. This is the historical record of what each
