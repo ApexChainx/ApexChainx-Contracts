@@ -505,6 +505,100 @@ fn test_stranger_cannot_set_config() {
     client.set_config(&actors.stranger, &symbol_short!("critical"), &20, &200, &1000);
 }
 
+#[test]
+fn test_storage_key_namespace_symbols_are_distinct() {
+    // -----------------------------------------------------------------------
+    // Storage-key collision regression test.
+    //
+    // Guards against future contributors accidentally reusing a Symbol string
+    // that is already occupied by another on-chain key.  Soroban instance
+    // storage is a flat key-value namespace: two constants that resolve to the
+    // same Symbol will silently alias the same storage slot, corrupting state.
+    //
+    // HOW TO MAINTAIN:
+    //   Every on-chain storage key constant defined in lib.rs (or re-exported
+    //   into it via `pub use`) MUST appear in this array. When you add a key,
+    //   append it here and update the schema inventory/snapshot too; see
+    //   docs/STORAGE_KEY_MIGRATION_CHECKLIST.md.
+    //
+    // KEY DEFINITIONS (all in apexchainx_calculator/src/lib.rs):
+    //   ADMIN_KEY                  = "ADMIN"
+    //   ADMIN_RENOUNCED_KEY        = "ADMINRN"
+    //   OPERATOR_KEY               = "OPERATOR"
+    //   PENDING_ADMIN_KEY          = "PADMIN"
+    //   PENDING_OP_KEY             = "POP"
+    //   PENDING_ADMIN_TS_KEY       = "PADMINTS"
+    //   PENDING_OP_TS_KEY          = "POPTS"
+    //   CONFIG_KEY                 = "CONFIG"
+    //   CUSTOM_CONFIG_KEY          = "CUSTCFG"
+    //   CONFIG_REGISTRY_KEY        = "CFGREG"
+    //   PAUSED_KEY                 = "PAUSED"
+    //   PAUSE_INFO_KEY             = "PAUSEINF"
+    //   STATS_KEY                  = "STATS"
+    //   SEVERITY_CALC_COUNTS_KEY   = "CALCCNT"
+    //   SEVERITY_VIOL_COUNTS_KEY   = "VIOLCNT"
+    //   LAST_CALCULATION_TS_KEY     = "CALCTS"
+    //   LAST_VIOLATION_TS_KEY       = "VIOLTS"
+    //   CUSTOM_TELEMETRY_KEY        = "CUSTEL"   (dedicated custom lane for #559)
+    //   HISTORY_KEY                = "HIST"
+    //   HISTORY_LEN_KEY            = "HISTLEN"  (cached history length for issue #463)
+    //   HIST_ENTRY_KEY             = "HISTE"    (v3 per-entry sub-key prefix, #582)
+    //   HIST_INDEX_KEY             = "HISTI"    (v3 per-outage index prefix, #580/#581)
+    //   HIST_HEAD_KEY              = "HISTH"    (v3 head counter)
+    //   HIST_TAIL_KEY              = "HISTT"    (v3 tail counter)
+    //   CONFIG_COUNT_KEY           = "CFGCNT"   (cached config count for issue #606)
+    //   STORAGE_VERSION_KEY        = "VER"
+    //   RETENTION_LIMIT_KEY        = "RETLIM"
+    //   TOTAL_PRUNED_KEY           = "TPRUNED"
+    //   TOTAL_ENTRIES_KEY          = "TTOTENT"
+    //   LAST_CFG_UPDATE_KEY        = "LCFGUPD"  (re-exported from config_metadata)
+    //   LCFG_UPD_ACTOR_KEY         = "LCFGUPDA" (re-exported from config_metadata, #671)
+    // -----------------------------------------------------------------------
+    let keys = [
+        ADMIN_KEY,
+        ADMIN_RENOUNCED_KEY,
+        OPERATOR_KEY,
+        PENDING_ADMIN_KEY,
+        PENDING_OP_KEY,
+        PENDING_ADMIN_TS_KEY,
+        PENDING_OP_TS_KEY,
+        CONFIG_KEY,
+        CUSTOM_CONFIG_KEY,
+        CONFIG_REGISTRY_KEY,
+        PAUSED_KEY,
+        PAUSE_INFO_KEY,
+        STATS_KEY,
+        SEVERITY_CALC_COUNTS_KEY,
+        SEVERITY_VIOL_COUNTS_KEY,
+        LAST_CALCULATION_TS_KEY,
+        LAST_VIOLATION_TS_KEY,
+        CUSTOM_TELEMETRY_KEY,
+        HISTORY_KEY,
+        HISTORY_LEN_KEY,
+        HIST_ENTRY_KEY,
+        HIST_INDEX_KEY,
+        HIST_HEAD_KEY,
+        HIST_TAIL_KEY,
+        CONFIG_COUNT_KEY,
+        STORAGE_VERSION_KEY,
+        RETENTION_LIMIT_KEY,
+        TOTAL_PRUNED_KEY,
+        TOTAL_ENTRIES_KEY,
+        LAST_CFG_UPDATE_KEY,
+        LCFG_UPD_ACTOR_KEY,
+    ];
+
+    for i in 0..keys.len() {
+        for j in (i + 1)..keys.len() {
+            assert_ne!(
+                keys[i], keys[j],
+                "storage key collision: keys[{}] == keys[{}] (both resolve to the same Symbol)",
+                i, j
+            );
+        }
+    }
+}
+
 // ============================================================
 // #28 – calculate_sla: operator only
 // ============================================================

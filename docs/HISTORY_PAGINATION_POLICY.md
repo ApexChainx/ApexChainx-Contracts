@@ -125,6 +125,23 @@ pub struct HistoryPage {
 `get_history_page_with_meta` is read-only, performs no storage writes, emits
 no events, and never mutates history.
 
+### Choosing a page size and using `has_more`
+
+- Request 50 to 200 entries per page. 200 (`MAX_PAGE_SIZE`) needs the fewest calls.
+- Advance by `items.len()`, never by the requested `limit`, which may be clamped.
+- `has_more` describes that call only. New entries can arrive after a `false`.
+- Pruning removes the oldest entries and shifts offsets. If `total` shrinks
+  between calls, restart from `offset = 0` and de-duplicate.
+
+```text
+offset = 0
+do { page = get_history_page_with_meta(offset, 200)
+     offset += page.items.len() } while (page.has_more)
+```
+
+See [PRUNE_INTERACTION.md](PRUNE_INTERACTION.md) and
+[HISTORY_PAGE_READ_COST.md](HISTORY_PAGE_READ_COST.md).
+
 ## Policy: overflow safety
 
 `offset` and `limit` are `u32`, so the naive computation `offset + limit`
