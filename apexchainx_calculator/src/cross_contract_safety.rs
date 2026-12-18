@@ -324,7 +324,131 @@ pub const FN_CANCEL_SETTLEMENT: Symbol = soroban_sdk::symbol_short!("can_setl");
 mod tests {
     use super::*;
     use soroban_sdk::testutils::Address as _;
-    use soroban_sdk::{symbol_short, Address, Env, Vec};
+    use soroban_sdk::{contract, contractimpl, symbol_short, Address, Env, Symbol, Val, Vec};
+
+    #[contract]
+    pub struct SafetyCallRecorder;
+
+    fn append_call(env: &Env, marker: u32) {
+        let key = symbol_short!("CALLLOG");
+        let mut log: Vec<u32> = env
+            .storage()
+            .instance()
+            .get(&key)
+            .unwrap_or_else(|| Vec::new(env));
+        log.push_back(marker);
+        env.storage().instance().set(&key, &log);
+    }
+
+    #[contractimpl]
+    impl SafetyCallRecorder {
+        pub fn perform(env: Env, marker: u32) -> u32 {
+            append_call(&env, marker);
+            marker
+        }
+
+        pub fn undo(env: Env, marker: u32) -> u32 {
+            append_call(&env, 100 + marker);
+            marker
+        }
+
+        pub fn log(env: Env) -> Vec<u32> {
+            env.storage()
+                .instance()
+                .get(&symbol_short!("CALLLOG"))
+                .unwrap_or_else(|| Vec::new(&env))
+        }
+    }
+
+    #[test]
+    fn rollback_invokes_compensations_in_reverse_call_order() {
+        let env = Env::default();
+        let target = env.register_contract(None, SafetyCallRecorder);
+        let client = SafetyCallRecorderClient::new(&env, &target);
+        let mut safety = CrossContractSafety::new(&env);
+
+        for marker in [1u32, 2] {
+            safety
+                .call(
+                    &env,
+                    &target,
+                    &symbol_short!("perform"),
+                    &[Val::from(marker)],
+                    symbol_short!("undo"),
+                    Vec::from_slice(&env, &[Val::from(marker)]),
+                )
+                .expect("recording call should succeed");
+        }
+        assert_eq!(client.log(), Vec::from_slice(&env, &[1u32, 2]));
+
+        safety.rollback_all(&env);
+
+        assert_eq!(
+            client.log(),
+            Vec::from_slice(&env, &[1u32, 2, 102, 101]),
+            "compensations must run in reverse order after the original calls"
+        );
+        assert!(!safety.has_pending());
+    }
+
+    #[test]
+    fn call_rejects_non_reversing_compensation_before_invocation() {
+        let env = Env::default();
+        let target = env.register_contract(None, SafetyCallRecorder);
+        let client = SafetyCallRecorderClient::new(&env, &target);
+        let mut safety = CrossContractSafety::new(&env);
+
+        let result = safety.call(
+            &env,
+            &target,
+            &symbol_short!("perform"),
+            &[Val::from(1u32)],
+            symbol_short!("perform"),
+            Vec::from_slice(&env, &[Val::from(1u32)]),
+        );
+
+        let error = result.expect_err("the original function cannot compensate itself");
+        assert_eq!(
+            error.error_symbol,
+            Some(Symbol::new(&env, ERR_INVALID_COMPENSATION_TAG))
+        );
+        assert!(client.log().is_empty(), "rejected calls must have no side effects");
+        assert_eq!(safety.depth(), 0);
+    }
+
+    #[test]
+    fn call_at_compensation_limit_is_rejected_before_invocation() {
+        let env = Env::default();
+        let target = env.register_contract(None, SafetyCallRecorder);
+        let client = SafetyCallRecorderClient::new(&env, &target);
+        let mut safety = CrossContractSafety::new(&env);
+        for _ in 0..MAX_COMPENSATION_DEPTH {
+            safety.compensation_stack.push_back((
+                target.clone(),
+                symbol_short!("perform"),
+                CompensationAction {
+                    tag: symbol_short!("undo"),
+                    args: Vec::new(&env),
+                },
+            ));
+        }
+
+        let result = safety.call(
+            &env,
+            &target,
+            &symbol_short!("perform"),
+            &[Val::from(1u32)],
+            symbol_short!("undo"),
+            Vec::from_slice(&env, &[Val::from(1u32)]),
+        );
+
+        let error = result.expect_err("the compensation limit must be enforced");
+        assert_eq!(
+            error.error_symbol,
+            Some(Symbol::new(&env, ERR_COMPENSATION_DEPTH_EXCEEDED))
+        );
+        assert!(client.log().is_empty(), "a full stack must not call the target");
+    }
 
     #[test]
     fn test_safe_invoke_unknown_contract_returns_fatal_error() {

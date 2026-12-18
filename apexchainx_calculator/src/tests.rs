@@ -517,12 +517,13 @@ fn test_storage_key_namespace_symbols_are_distinct() {
     //
     // HOW TO MAINTAIN:
     //   Every on-chain storage key constant defined in lib.rs (or re-exported
-    //   into it via `pub use`) MUST appear in this array.  When you add a new
-    //   key constant, append it here and run `cargo test --lib` to confirm
-    //   there is no collision before merging.
+    //   into it via `pub use`) MUST appear in this array. When you add a key,
+    //   append it here and update the schema inventory/snapshot too; see
+    //   docs/STORAGE_KEY_MIGRATION_CHECKLIST.md.
     //
     // KEY DEFINITIONS (all in apexchainx_calculator/src/lib.rs):
     //   ADMIN_KEY                  = "ADMIN"
+    //   ADMIN_RENOUNCED_KEY        = "ADMINRN"
     //   OPERATOR_KEY               = "OPERATOR"
     //   PENDING_ADMIN_KEY          = "PADMIN"
     //   PENDING_OP_KEY             = "POP"
@@ -530,6 +531,7 @@ fn test_storage_key_namespace_symbols_are_distinct() {
     //   PENDING_OP_TS_KEY          = "POPTS"
     //   CONFIG_KEY                 = "CONFIG"
     //   CUSTOM_CONFIG_KEY          = "CUSTCFG"
+    //   CONFIG_REGISTRY_KEY        = "CFGREG"
     //   PAUSED_KEY                 = "PAUSED"
     //   PAUSE_INFO_KEY             = "PAUSEINF"
     //   STATS_KEY                  = "STATS"
@@ -554,6 +556,7 @@ fn test_storage_key_namespace_symbols_are_distinct() {
     // -----------------------------------------------------------------------
     let keys = [
         ADMIN_KEY,
+        ADMIN_RENOUNCED_KEY,
         OPERATOR_KEY,
         PENDING_ADMIN_KEY,
         PENDING_OP_KEY,
@@ -561,6 +564,7 @@ fn test_storage_key_namespace_symbols_are_distinct() {
         PENDING_OP_TS_KEY,
         CONFIG_KEY,
         CUSTOM_CONFIG_KEY,
+        CONFIG_REGISTRY_KEY,
         PAUSED_KEY,
         PAUSE_INFO_KEY,
         STATS_KEY,

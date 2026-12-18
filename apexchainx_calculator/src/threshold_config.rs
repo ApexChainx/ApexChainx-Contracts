@@ -102,6 +102,45 @@ mod threshold_tests {
     }
 
     #[test]
+    fn test_threshold_min_max_and_u32_overflow_boundary() {
+        assert_eq!(
+            SLACalculatorContract::validate_general_bounds(1, 1, 2),
+            Ok(())
+        );
+        assert_eq!(
+            SLACalculatorContract::validate_general_bounds(1440, 1, 2),
+            Ok(())
+        );
+        for threshold in [0, 1441, u32::MAX] {
+            assert_eq!(
+                SLACalculatorContract::validate_general_bounds(threshold, 1, 2),
+                Err(SLAError::InvalidThreshold),
+                "threshold_minutes={threshold} must be outside the accepted range"
+            );
+        }
+    }
+
+    #[test]
+    fn test_cross_severity_threshold_inversion_is_rejected_without_state_change() {
+        let env = Env::default();
+        let (admin, _operator, client) = setup(&env);
+        let critical = client.get_config(&symbol_short!("critical"));
+        let high_before = client.get_config(&symbol_short!("high"));
+        let inverted_high = critical.threshold_minutes - 1;
+
+        assert_eq!(
+            client.try_set_config(&admin, &symbol_short!("high"), &inverted_high, &25, &500),
+            Err(Ok(SLAError::InvalidThreshold)),
+            "high must not have a shorter threshold than critical"
+        );
+        assert_eq!(
+            client.get_config(&symbol_short!("high")),
+            high_before,
+            "a rejected threshold inversion must not partially update storage"
+        );
+    }
+
+    #[test]
     fn test_near_zero_threshold_one_minute() {
         let env = Env::default();
         let (admin, operator, client) = setup(&env);
