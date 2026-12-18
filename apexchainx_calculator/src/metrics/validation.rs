@@ -60,4 +60,11 @@ mod tests {
             Err(MetricValidationError::ViolationsExceedTotal)
         );
     }
+
+    #[test]
+    fn test_validate_metric_totals_reports_first_error() {
+        use MetricValidationError::*;
+        assert_eq!(validate_metric_totals(1, 2, -1, 1), Err(ViolationsExceedTotal));
+        assert_eq!(validate_metric_totals(2, 2, -1, 1), Err(NegativeReward));
+    }
 }
