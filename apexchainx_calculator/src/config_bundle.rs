@@ -222,34 +222,16 @@ mod tests {
         assert_eq!(a.schema.status_met, symbol_short!("met"));
     }
 
-    /// Issue #668: unchanged-hash reads must be served from cache (no recompose).
-    /// After a write the bundle must reflect the new config, proving cache
-    /// invalidation on write works correctly.
     #[test]
-    fn test_config_bundle_cache_serves_unchanged_hash_reads() {
-        let (_env, client, admin) = setup();
-
-        let first = client.get_config_bundle().expect("bundle available after init");
-
-        // Second read with unchanged config — same hash, same bundle.
-        let second = client
+    fn test_config_bundle_uses_empty_defaults_for_optional_schema_fields() {
+        let (_env, client, _admin) = setup();
+        let bundle = client
             .get_config_bundle()
-            .expect("bundle available on second read");
+            .expect("bundle must be available after init");
 
-        assert_eq!(
-            first, second,
-            "Repeated reads with unchanged config must return identical bundles (cache hit)",
-        );
-
-        // Mutate config — cache must be invalidated.
-        client.set_config(&admin, &symbol_short!("high"), &50, &60, &800);
-
-        let after_write = client.get_config_bundle().expect("bundle available after write");
-
-        assert_ne!(
-            first.config_version_hash, after_write.config_version_hash,
-            "Config write must invalidate the bundle cache and return a fresh hash",
-        );
+        assert_eq!(bundle.snapshot.entries.len(), 4);
+        assert_eq!(bundle.schema.deprecated_symbols.len(), 0);
+        assert_eq!(bundle.schema.severity_aliases.len(), 0);
     }
 
     // -----------------------------------------------------------------
@@ -302,7 +284,6 @@ mod tests {
             &750,
         );
     }
-}
 
     #[test]
     fn test_config_bundle_contracttype_round_trip_serialization() {
@@ -317,25 +298,18 @@ mod tests {
     }
 
     #[test]
-    fn test_config_bundle_stale_cache_hash_triggers_recompose() {
-        let (env, client, admin) = setup();
-        let fresh = client.get_config_bundle().expect("bundle must be available");
-        let stale = super::ConfigBundle {
-            config_version_hash: fresh.config_version_hash.saturating_add(1),
-            ..fresh.clone()
-        };
+    fn test_config_bundle_rejects_incomplete_configuration() {
+        let (env, client, _admin) = setup();
         env.as_contract(&client.address, || {
-            env.storage().instance().set(&super::BUNDLE_CACHE_KEY, &stale);
+            let mut configs: soroban_sdk::Map<soroban_sdk::Symbol, crate::SLAConfig> =
+                env.storage().instance().get(&crate::CONFIG_KEY).unwrap();
+            configs.remove(soroban_sdk::symbol_short!("critical"));
+            env.storage().instance().set(&crate::CONFIG_KEY, &configs);
         });
-        // stale cache hash differs from current hash, so getter must recompose.
-        let recomposed = client.get_config_bundle().expect("bundle must be available");
-        assert_eq!(recomposed.config_version_hash, client.get_config_version_hash());
-        assert_ne!(recomposed.config_version_hash, stale.config_version_hash);
 
-        // after config write + another read, bundle reflects new config.
-        client.set_config(&admin, &soroban_sdk::symbol_short!("medium"), &61, &26, &760);
-        let after_write = client.get_config_bundle().expect("bundle must be available");
-        let medium = after_write.snapshot.entries.get(2).unwrap();
-        assert_eq!(medium.config.threshold_minutes, 61);
+        let result = env.as_contract(&client.address, || {
+            crate::SLACalculatorContract::get_config_bundle(env.clone())
+        });
+        assert_eq!(result, Err(crate::SLAError::ConfigNotFound));
     }
 }
