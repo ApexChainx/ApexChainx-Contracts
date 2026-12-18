@@ -170,6 +170,41 @@ mod severity_curve_tests {
         rejects(&client, &admin, symbol_short!("medium"), 240, 60, 90);
     }
 
+    #[test]
+    fn test_mttr_just_below_at_and_above_each_severity_threshold() {
+        let env = Env::default();
+        let (admin, _, client) = setup(&env);
+        seed_baseline(&client, &admin);
+
+        for (severity, threshold) in [
+            (symbol_short!("critical"), 60u32),
+            (symbol_short!("high"), 120u32),
+            (symbol_short!("medium"), 240u32),
+            (symbol_short!("low"), 1440u32),
+        ] {
+            let just_below = client.calculate_sla_view(
+                &symbol_short!("curve"),
+                &severity,
+                &(threshold - 1),
+            );
+            let at_threshold =
+                client.calculate_sla_view(&symbol_short!("curve"), &severity, &threshold);
+            let just_above = client.calculate_sla_view(
+                &symbol_short!("curve"),
+                &severity,
+                &(threshold + 1),
+            );
+
+            assert_eq!(just_below.status, symbol_short!("met"));
+            assert_eq!(at_threshold.status, symbol_short!("met"));
+            assert_eq!(just_above.status, symbol_short!("viol"));
+            assert_eq!(just_below.mttr_minutes, threshold - 1);
+            assert_eq!(at_threshold.mttr_minutes, threshold);
+            assert_eq!(just_above.mttr_minutes, threshold + 1);
+            assert!(just_above.amount < 0);
+        }
+    }
+
     // ── Cross-severity ordering (critical ≥ high ≥ medium; low exempt) ─
 
     #[test]

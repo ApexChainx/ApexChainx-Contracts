@@ -24,13 +24,34 @@
 mod coordination_harness_tests {
     use alloc::format;
     use soroban_sdk::testutils::Address as _;
-    use soroban_sdk::{symbol_short, Address, Env, Symbol, Vec};
+    use soroban_sdk::{contract, contractimpl, symbol_short, Address, Env, Symbol, Vec};
 
     use crate::cross_contract_safety::{self, CrossContractCallStatus, CrossContractSafety};
     use crate::event_correlation;
     use crate::version_negotiation::{
         build_negotiation_info, negotiate_contract_versions, NegotiationOutcome, VersionNegotiationInfo,
     };
+
+    #[contract]
+    pub struct RollbackProbe;
+
+    #[contractimpl]
+    impl RollbackProbe {
+        pub fn apply(_env: Env, marker: u32) -> u32 {
+            marker
+        }
+
+        pub fn undo(env: Env, marker: u32) {
+            let key = symbol_short!("undo_log");
+            let mut log: Vec<u32> = env
+                .storage()
+                .instance()
+                .get(&key)
+                .unwrap_or_else(|| Vec::new(&env));
+            log.push_back(marker);
+            env.storage().instance().set(&key, &log);
+        }
+    }
 
     // -----------------------------------------------------------------------
     // Helper: build a mock peer info
@@ -188,6 +209,85 @@ mod coordination_harness_tests {
         assert!(result.is_err(), "Call to unknown contract must return error");
         assert_eq!(result.unwrap_err().status, CrossContractCallStatus::FatalError);
         assert_eq!(safety.depth(), 0, "No compensation registered on failure");
+    }
+
+    #[test]
+    fn test_harness_downstream_failure_compensates_prior_calls_in_reverse_order() {
+        use soroban_sdk::IntoVal;
+
+        let env = Env::default();
+        let mut safety = CrossContractSafety::new(&env);
+        let probe = env.register_contract(None, RollbackProbe);
+
+        for marker in [1u32, 2u32] {
+            let args = [marker.into_val(&env)];
+            let mut compensation_args = Vec::new(&env);
+            compensation_args.push_back(marker.into_val(&env));
+            safety
+                .call(
+                    &env,
+                    &probe,
+                    &symbol_short!("apply"),
+                    &args,
+                    symbol_short!("undo"),
+                    compensation_args,
+                )
+                .expect("probe calls should succeed");
+        }
+        assert_eq!(safety.depth(), 2);
+
+        let downstream_failure = safety.call(
+            &env,
+            &Address::generate(&env),
+            &symbol_short!("apply"),
+            &[],
+            symbol_short!("undo"),
+            Vec::new(&env),
+        );
+        assert_eq!(
+            downstream_failure.unwrap_err().status,
+            CrossContractCallStatus::FatalError
+        );
+        assert_eq!(safety.depth(), 2, "Prior compensations remain pending until rollback");
+
+        safety.rollback_all(&env);
+
+        let undo_log: Vec<u32> = env.as_contract(&probe, || {
+            env.storage()
+                .instance()
+                .get(&symbol_short!("undo_log"))
+                .unwrap_or_else(|| Vec::new(&env))
+        });
+        assert_eq!(undo_log.len(), 2);
+        assert_eq!(undo_log.get(0), Some(2));
+        assert_eq!(undo_log.get(1), Some(1));
+        assert_eq!(safety.depth(), 0);
+        assert!(!safety.has_pending());
+    }
+
+    #[test]
+    fn test_harness_rejects_non_reversing_compensation_without_calling_target() {
+        let env = Env::default();
+        let mut safety = CrossContractSafety::new(&env);
+        let unknown = Address::generate(&env);
+        let function = symbol_short!("apply");
+
+        let result = safety.call(
+            &env,
+            &unknown,
+            &function,
+            &[],
+            function.clone(),
+            Vec::new(&env),
+        );
+
+        let error = result.unwrap_err();
+        assert_eq!(error.status, CrossContractCallStatus::FatalError);
+        assert_eq!(
+            error.error_symbol,
+            Some(Symbol::new(&env, cross_contract_safety::ERR_INVALID_COMPENSATION_TAG))
+        );
+        assert_eq!(safety.depth(), 0);
     }
 
     #[test]

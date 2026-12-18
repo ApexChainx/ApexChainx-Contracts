@@ -338,6 +338,72 @@ mod tests {
         assert_eq!(retry_state.stored_version, STORAGE_VERSION);
         assert!(!retry_state.needs_migration);
     }
+
+    #[test]
+    fn test_legacy_history_fixture_migrates_forward_without_data_loss() {
+        use crate::{
+            history, HIST_HEAD_KEY, HIST_TAIL_KEY, HISTORY_KEY, HISTORY_LEN_KEY, SLAResult,
+            STORAGE_VERSION, STORAGE_VERSION_KEY,
+        };
+        use soroban_sdk::{symbol_short, Vec};
+
+        let (env, client) = setup();
+        let admin = client.get_admin();
+        let first = SLAResult {
+            outage_id: symbol_short!("OLD_A"),
+            status: symbol_short!("met"),
+            mttr_minutes: 20,
+            threshold_minutes: 30,
+            amount: 500,
+            payment_type: symbol_short!("rew"),
+            rating: symbol_short!("top"),
+            config_version_hash: 11,
+            recorded_at: 1_700_000_000,
+        };
+        let second = SLAResult {
+            outage_id: symbol_short!("OLD_B"),
+            status: symbol_short!("viol"),
+            mttr_minutes: 45,
+            threshold_minutes: 30,
+            amount: -750,
+            payment_type: symbol_short!("pen"),
+            rating: symbol_short!("poor"),
+            config_version_hash: 12,
+            recorded_at: 1_700_000_060,
+        };
+        let mut legacy_history = Vec::new(&env);
+        legacy_history.push_back(first.clone());
+        legacy_history.push_back(second.clone());
+
+        env.as_contract(&client.address, || {
+            env.storage().instance().set(&HISTORY_KEY, &legacy_history);
+            env.storage().instance().remove(&HISTORY_LEN_KEY);
+            env.storage().instance().remove(&HIST_HEAD_KEY);
+            env.storage().instance().remove(&HIST_TAIL_KEY);
+            env.storage().instance().set(&STORAGE_VERSION_KEY, &1u32);
+        });
+
+        client.migrate(&admin);
+
+        assert_eq!(client.get_storage_version(), STORAGE_VERSION);
+        let migrated = client.get_history();
+        assert_eq!(migrated.len(), 2);
+        assert_eq!(migrated.get(0), Some(first));
+        assert_eq!(migrated.get(1), Some(second));
+        assert_eq!(client.get_full_audit_state().history_len, 2);
+        env.as_contract(&client.address, || {
+            assert!(!env.storage().instance().has(&HISTORY_KEY));
+            assert_eq!(history::len(&env), 2);
+            assert_eq!(
+                history::entries_for_outage(&env, &symbol_short!("OLD_A")).len(),
+                1
+            );
+            assert_eq!(
+                history::entries_for_outage(&env, &symbol_short!("OLD_B")).len(),
+                1
+            );
+        });
+    }
 }
 
 #[cfg(test)]
@@ -478,6 +544,8 @@ mod upgrade_flow_integration_tests {
         let env = Env::default();
         let (admin, contract_id, client) = setup(&env);
 
+        let reason = soroban_sdk::String::from_str(&env, "preserve on refused rollback");
+        client.pause(&admin, &reason);
         let future_version = STORAGE_VERSION + 1;
         env.as_contract(&contract_id, || {
             env.storage()
@@ -487,6 +555,15 @@ mod upgrade_flow_integration_tests {
 
         assert!(client.try_migrate(&admin).is_err());
         assert_eq!(client.get_migration_state().stored_version, future_version);
+        let (paused, pause_info): (bool, Option<crate::PauseInfo>) =
+            env.as_contract(&contract_id, || {
+                (
+                    env.storage().instance().get(&crate::PAUSED_KEY).unwrap_or(false),
+                    env.storage().instance().get(&crate::PAUSE_INFO_KEY),
+                )
+            });
+        assert!(paused);
+        assert_eq!(pause_info.unwrap().reason, reason);
     }
 
     /// After a full multi-arm migration the contract is still usable: the
