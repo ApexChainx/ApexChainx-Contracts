@@ -68,6 +68,32 @@ fn test_storage_key_set_pinned_to_version_snapshot_or_newer() {
     );
 }
 
+#[test]
+fn test_keys_outside_the_snapshot_do_not_collide() {
+    let env = soroban_sdk::Env::default();
+    let keys = crate::api_stability::storage_key_symbols();
+    assert!(keys.iter().enumerate().all(|(i, k)| !keys[..i].contains(k)));
+    for (key, name) in [
+        (crate::ADMIN_RENOUNCED_KEY, "ADMINRN"),
+        (crate::CONFIG_REGISTRY_KEY, "CFGREG"),
+        (crate::CUSTOM_TELEMETRY_KEY, "CUSTEL"),
+    ] {
+        assert_eq!(key, soroban_sdk::Symbol::new(&env, name));
+        assert!(!keys.contains(&name));
+    }
+}
+
+#[test]
+fn test_topics_schema_and_ts_constants_are_pinned() {
+    use soroban_sdk::symbol_short;
+    assert_eq!(crate::event_schema::EVENT_SLA_CALC, symbol_short!("sla_calc"));
+    assert_eq!(crate::event_schema::EVENT_SETTLE_INTENT, symbol_short!("set_int"));
+    assert_eq!((crate::RESULT_SCHEMA_VERSION, crate::RESULT_SCHEMA_FIELD_COUNT), (2, 9));
+    let ts = include_str!("../../ts/generated/contractConstants.ts");
+    assert!(ts.contains(&alloc::format!("MAX_HISTORY_SIZE = {};", crate::MAX_HISTORY_SIZE)));
+    assert!(ts.contains(&alloc::format!("RESULT_SCHEMA_VERSION = {};", crate::RESULT_SCHEMA_VERSION)));
+}
+
 #[cfg(test)]
 mod access_control_invariant_tests {
     use crate::{SLACalculatorContract, SLACalculatorContractClient};
