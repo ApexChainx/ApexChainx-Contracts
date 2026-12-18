@@ -109,6 +109,26 @@ a documented tolerance, not a config error:
 | 10 | `InvalidReward` | Reward base outside valid range or violates cross-parameter consistency | Adjust to valid range (1–100,000) or ensure penalty × 1.5 < reward |
 | 11 | `InvalidSeverity` | Severity not in supported set | Use one of: critical, high, medium, low |
 
+### Rule-to-Error Map
+
+Each input is a `set_config` call against the default configuration, written as
+`severity, threshold, penalty, reward`. Rules are listed in the order they run.
+
+| Rule | Error | Triggering input |
+|------|-------|------------------|
+| Canonical severity | `InvalidSeverity` (11) | `urgent, 15, 100, 750` |
+| Threshold 1 to 1,440 | `InvalidThreshold` (8) | `low, 0, 10, 600` |
+| Penalty 1 to 10,000 | `InvalidPenalty` (9) | `low, 120, 0, 600` |
+| Reward 1 to 100,000 | `InvalidReward` (10) | `low, 120, 10, 0` |
+| Per-severity threshold cap | `InvalidThreshold` (8) | `critical, 61, 100, 750` |
+| Per-severity penalty limit | `InvalidPenalty` (9) | `high, 30, 24, 750` |
+| Penalty × 3 < reward × 2 | `InvalidReward` (10) | `critical, 15, 100, 150` |
+| Penalty ordering across severities | `InvalidPenalty` (9) | `medium, 60, 51, 750` |
+| Threshold ordering across severities | `InvalidThreshold` (8) | `high, 61, 50, 750` |
+
+A frozen config returns `ConfigFrozen` (16) before any of these rules run. The
+rules live in [`lib.rs`](../apexchainx_calculator/src/lib.rs).
+
 ### Deterministic Failure Guarantees
 
 | Property | Guarantee |
