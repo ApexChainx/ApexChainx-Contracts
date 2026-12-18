@@ -43,6 +43,23 @@ Legend:
 | [MODULE_OWNERSHIP.md](MODULE_OWNERSHIP.md) | **Reference** | Module-to-owner map and review routing (see also [.github/CODEOWNERS](../.github/CODEOWNERS)) |
 | [AUTH_MODEL.md](AUTH_MODEL.md) | **Reference** | Role model (admin / operator) and auth boundaries |
 | [CROSS_CONTRACT_DEPLOYMENT_CHECKLIST.md](CROSS_CONTRACT_DEPLOYMENT_CHECKLIST.md) | **Reference** | Multi-contract deployment compatibility checklist |
+| [COORDINATION_SPEC.md](COORDINATION_SPEC.md) | **Reference** | Cross-contract failure modes and idempotency |
+| [DEPLOYMENT_RUNBOOK.md](DEPLOYMENT_RUNBOOK.md) | **Reference** | Hash capture, testnet dry run and publish steps |
+| [ops-state-machine-diagram.md](ops-state-machine-diagram.md) | **Reference** | Pause and freeze states and the calls each blocks |
+
+## Find docs by code module
+
+| Module | Documents |
+|---|---|
+| [`config_freeze.rs`](../apexchainx_calculator/src/config_freeze.rs) | [ops-state-machine-diagram.md](ops-state-machine-diagram.md), [CONFIG_FREEZE_AUDIT.md](CONFIG_FREEZE_AUDIT.md) |
+| [`cross_contract_safety.rs`](../apexchainx_calculator/src/cross_contract_safety.rs) | [COORDINATION_SPEC.md](COORDINATION_SPEC.md) |
+| [`error_responses.rs`](../apexchainx_calculator/src/error_responses.rs) | [FAILURE_TAXONOMY.md](FAILURE_TAXONOMY.md), [sla-error-additions-guide.md](sla-error-additions-guide.md) |
+| [`event_schema.rs`](../apexchainx_calculator/src/event_schema.rs) | [EVENT_TOPIC_COMPATIBILITY.md](EVENT_TOPIC_COMPATIBILITY.md) |
+| [`governance.rs`](../apexchainx_calculator/src/governance.rs) | [GOVERNANCE_REFERENCE.md](GOVERNANCE_REFERENCE.md) |
+| [`history.rs`](../apexchainx_calculator/src/history.rs) | [HISTORY_PAGINATION_POLICY.md](HISTORY_PAGINATION_POLICY.md) |
+| [`oracle.rs`](../apexchainx_calculator/src/oracle.rs) | [ORACLE.md](ORACLE.md) |
+| [`storage_version.rs`](../apexchainx_calculator/src/storage_version.rs) | [UPGRADE_PLAYBOOK.md](UPGRADE_PLAYBOOK.md), [MIGRATION_STATE_CONSUMPTION.md](MIGRATION_STATE_CONSUMPTION.md) |
+| [`version_negotiation.rs`](../apexchainx_calculator/src/version_negotiation.rs) | [VERSION_NEGOTIATION_CONTRIBUTOR_GUIDE.md](VERSION_NEGOTIATION_CONTRIBUTOR_GUIDE.md) |
 
 ## Contract behaviour & config
 
