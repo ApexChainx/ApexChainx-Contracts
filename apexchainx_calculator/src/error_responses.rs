@@ -155,4 +155,33 @@ mod tests {
         assert!(!is_invalid_input(&err));
         assert!(is_unauthorized(&err));
     }
+
+    #[test]
+    fn test_error_codes_are_stable() {
+        assert_eq!(SLAError::AlreadyInitialized as u32, 1);
+        assert_eq!(SLAError::InvalidThreshold as u32, 8);
+        assert_eq!(SLAError::ExposureOverflow as u32, 22);
+    }
+
+    #[test]
+    fn test_info_policy_and_config_hash() {
+        use crate::{deployment_policy::DeploymentPolicy, SLACalculatorContract, SLACalculatorContractClient};
+        use soroban_sdk::{symbol_short, testutils::Address as _, testutils::Ledger as _, Address, Env};
+        let env = Env::default();
+        env.mock_all_auths();
+        let id = env.register_contract(None, SLACalculatorContract);
+        let client = SLACalculatorContractClient::new(&env, &id);
+        assert_eq!(client.try_get_contract_info().err(), Some(Ok(SLAError::NotInitialized)));
+        let admin = Address::generate(&env);
+        client.initialize(&admin, &Address::generate(&env));
+        // Rewriting identical values keeps the hash; a real change moves it.
+        let hash = client.get_config_version_hash();
+        client.set_config(&admin, &symbol_short!("critical"), &15, &100, &750);
+        assert_eq!(client.get_config_version_hash(), hash);
+        client.set_config(&admin, &symbol_short!("critical"), &14, &100, &750);
+        assert_ne!(client.get_config_version_hash(), hash);
+        assert_eq!(client.get_last_config_update().unwrap().actor, Some(admin));
+        env.ledger().set_protocol_version(DeploymentPolicy::REQUIRED_PROTOCOL_VERSION - 1);
+        assert!(!DeploymentPolicy::verify_deployment_compatibility(&env));
+    }
 }

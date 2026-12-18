@@ -247,17 +247,23 @@ mod tests {
         );
         assert_eq!(result.mttr_minutes, 30, "freeze must not block calculate_sla");
     }
-}
 
     #[test]
-    fn test_freeze_unfreeze_idempotent_and_no_double_flip() {
-        let (_env, client, admin, _operator) = setup();
-        client.freeze_config(&admin);
-        client.freeze_config(&admin); // double-freeze should remain frozen (no-op)
-        assert!(client.is_config_frozen());
-        client.unfreeze_config(&admin);
-        client.unfreeze_config(&admin); // double-unfreeze should remain thawed
-        assert!(!client.is_config_frozen());
+    fn test_freeze_unfreeze_transition_results_are_idempotent() {
+        let (env, client, _admin, _operator) = setup();
+
+        env.as_contract(&client.address, || {
+            assert!(!super::unfreeze_config(&env));
+            assert!(super::freeze_config(&env));
+            assert!(!super::freeze_config(&env));
+            assert_eq!(
+                super::require_not_frozen(&env),
+                Err(crate::SLAError::ConfigFrozen)
+            );
+            assert!(super::unfreeze_config(&env));
+            assert!(!super::unfreeze_config(&env));
+            assert_eq!(super::require_not_frozen(&env), Ok(()));
+        });
     }
 
     #[test]
@@ -268,3 +274,4 @@ mod tests {
         client.freeze_config(&admin);
         client.remove_custom_severity(&admin, &soroban_sdk::symbol_short!("bronze"));
     }
+}

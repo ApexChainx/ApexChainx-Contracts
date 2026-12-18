@@ -55,7 +55,7 @@ use std::vec::Vec as StdVec;
 use soroban_sdk::testutils::{Address as _, EnvTestConfig, Ledger as _};
 use soroban_sdk::{symbol_short, Address, Env, Symbol};
 
-use crate::{SLACalculatorContract, SLACalculatorContractClient};
+use crate::{SLACalculatorContract, SLACalculatorContractClient, SLAError};
 
 /// Number of history entries recorded before the pagination cases are
 /// captured. Deliberately above [`crate::history::MAX_PAGE_SIZE`] so the
@@ -598,6 +598,13 @@ fn generate_ts_parity_fixtures() {
             offset,
             limit
         );
+        if limit == 0 || offset == u32::MAX {
+            assert_eq!(
+                page.items.len(),
+                0,
+                "zero limits and out-of-range offsets must return an empty page"
+            );
+        }
         let first = page
             .items
             .get(0)
@@ -657,6 +664,20 @@ fn generate_ts_parity_fixtures() {
     let newest = FIRST_TIMESTAMP + u64::from(HISTORY_ENTRIES - 1) * TIMESTAMP_STEP;
     let admin = client.get_admin();
     env.ledger().set_timestamp(newest);
+    let history_before_invalid_prune = client.get_history_page(&0, &HISTORY_ENTRIES);
+    for min_age_seconds in [newest, newest + 1] {
+        assert_eq!(
+            client.try_prune_history_by_age(&admin, &min_age_seconds),
+            Err(Ok(SLAError::InvalidInput)),
+            "an age equal to or greater than the current ledger time must be rejected"
+        );
+        assert_eq!(
+            client.get_history_page(&0, &HISTORY_ENTRIES),
+            history_before_invalid_prune,
+            "a rejected prune must not change contract history"
+        );
+    }
+
     let mut prune_cases = StdVec::new();
     for min_age_seconds in [newest - 1, 15_000, 3_600, 600, 0] {
         env.budget().reset_unlimited();

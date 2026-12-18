@@ -406,4 +406,33 @@ mod tests {
             BYTES_PER_CUSTOM_SEVERITY
         );
     }
+
+    #[test]
+    fn test_footprint_payload_and_migration_guards() {
+        let (env, client, admin, operator) = setup();
+        for (id, mttr) in [(symbol_short!("E1"), 1), (symbol_short!("E2"), 500)] {
+            let r = client.calculate_sla(&operator, &id, &symbol_short!("high"), &mttr);
+            assert!(crate::payload_optimizer::is_consistent_payment(&r.status, &r.payment_type));
+            assert!(crate::payload_optimizer::is_valid_rating(&r.rating));
+        }
+        let full = client.get_storage_footprint_estimate();
+        client.prune_history(&admin, &1);
+        assert!(client.get_storage_footprint_estimate() < full);
+        client.migrate(&admin); // already current: no-op
+        let set = |v: u32| env.as_contract(&client.address, || env.storage().instance().set(&crate::STORAGE_VERSION_KEY, &v));
+        set(crate::STORAGE_VERSION + 1);
+        assert_eq!(client.try_migrate(&admin), Err(Ok(SLAError::VersionMismatch)));
+        set(crate::STORAGE_VERSION - 1);
+        client.migrate(&admin);
+        assert!(env.as_contract(&client.address, || crate::storage_version::is_migration_complete(&env)));
+    }
+
+    #[test]
+    fn test_oracle_rejects_missing_data_and_bad_math() {
+        use crate::oracle::{OracleContract, OracleError};
+        let env = Env::default();
+        let result = OracleContract::aggregate_reports(env.clone(), soroban_sdk::Vec::new(&env));
+        assert_eq!(result, Err(OracleError::NoDataAvailable));
+        assert_eq!(OracleContract::safe_add(u128::MAX, 1), Err(OracleError::MathOverflow));
+    }
 }
