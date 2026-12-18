@@ -262,4 +262,30 @@ mod severity_curve_tests {
         assert!(SLACalculatorContract::validate_general_bounds(1, 1, 100_001).is_err());
         assert!(SLACalculatorContract::validate_general_bounds(1, 1, 100_000).is_ok());
     }
+
+    #[test]
+    fn test_mttr_edges_and_threshold_relationships() {
+        let env = Env::default();
+        let (admin, operator, client) = setup(&env);
+        // Default critical threshold is 15 minutes, inclusive.
+        for (id, mttr, want) in [("M14", 14, "met"), ("M15", 15, "met"), ("M16", 16, "viol")] {
+            let r = client.calculate_sla(&operator, &Symbol::new(&env, id), &symbol_short!("critical"), &mttr);
+            assert_eq!(r.status, Symbol::new(&env, want));
+        }
+        rejects(&client, &admin, symbol_short!("medium"), 121, 25, 750); // > low 120
+        assert!(SLACalculatorContract::validate_general_bounds(u32::MAX, 1, 100).is_err());
+    }
+
+    #[test]
+    fn test_failed_cross_contract_calls_leave_nothing_to_undo() {
+        use crate::cross_contract_safety::*;
+        let env = Env::default();
+        let (target, mut safety) = (Address::generate(&env), CrossContractSafety::new(&env));
+        let mut call = |undo| safety.call(&env, &target, &FN_LOCK_FUNDS, &[], undo, soroban_sdk::Vec::new(&env));
+        // A compensation equal to the original call would repeat it, not undo it.
+        assert!(call(FN_LOCK_FUNDS).is_err());
+        // Unknown contract: the failure propagates and demands a rollback.
+        assert!(requires_rollback(call(COMP_UNLOCK_FUNDS).unwrap_err().status));
+        assert!(!safety.has_pending());
+    }
 }
