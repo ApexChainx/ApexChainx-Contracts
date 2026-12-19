@@ -2,16 +2,40 @@
 
 ## Supported Versions
 
-Use this section to tell people about which versions of your project are currently being supported with security updates.
+Security updates are provided only for the versions listed below. Older
+versions are not patched; operators running an unsupported version should
+upgrade to a supported release before reporting an issue.
 
-| Version | Supported          |
-| ------- | ------------------ |
-| v1.0.x  | :white_check_mark: |
-| < v1.0  | :x:                |
+| Version | Supported          | Security updates |
+| ------- | ------------------ | ---------------- |
+| v1.0.x  | :white_check_mark: | Yes — active security fixes |
+| < v1.0  | :x:                | No — upgrade to v1.0.x |
+
+The supported-version window and upgrade expectations are described in the
+[Contract Maintenance Policy](docs/CONTRACT_MAINTENANCE_POLICY.md).
 
 ## Scope
 
 This security policy applies to all smart contracts and related software within the ApexChainx-Contracts repository.
+
+### Local Security Checks
+
+Before reporting an issue, or when reviewing a dependency change, run the
+same checks used by the `security.yml` CI workflow locally:
+
+```bash
+# Audit dependencies for known advisories
+cargo audit
+
+# Enforce license, ban, and source policies
+cargo deny check
+
+# Verify no_std compliance
+./scripts/check-no-std.sh
+```
+
+If any of these commands fail, include the full output in your report.
+=======
 
 ## Dependency Updates
 
@@ -80,7 +104,7 @@ We take the security of our smart contracts seriously. If you believe you have f
 
 **Please do not report security vulnerabilities through public GitHub issues.**
 
-Instead, please email your findings to [security@apexchainx.example.com]. 
+Instead, please email your findings to [security@apexchainx.example.com].
 
 ### Secure Reporting Method
 
@@ -92,6 +116,18 @@ You can encrypt your communication using our PGP key:
 ```
 *(Please contact us for the actual PGP key if needed, or use the email provided above securely.)*
 
+A minimal report should include the affected contract/version, a
+reproduction (test case or transaction sequence), and the impact you
+observed. For example:
+
+```bash
+# Encrypt a report with the published PGP key before sending
+gpg --armor --encrypt --recipient security@apexchainx.example.com report.txt
+
+# Send the encrypted report
+mail -s "Security report: <contract> <version>" security@apexchainx.example.com < report.txt.asc
+```
+
 ### Response Timeline
 
 - We will acknowledge receipt of your vulnerability report within 48 hours.
@@ -101,3 +137,24 @@ You can encrypt your communication using our PGP key:
 ## Disclosure Policy
 
 We ask that you do not disclose the vulnerability publicly until we have had a chance to address it. We will notify you when the issue has been patched and is safe to disclose. We appreciate your cooperation in keeping our ecosystem secure.
+
+### Disclosure and Patch SLA
+
+| Stage | Target |
+| ----- | ------ |
+| Acknowledgement of report | Within 48 hours |
+| Detailed response (reproduction status + remediation plan) | Within 7 days |
+| Critical issue remediation | Within 14 days of confirmation |
+| Coordinated public disclosure | After the patch is released and operators have been notified |
+
+Disclosure timing is coordinated with the reporter: we will agree on a
+public disclosure date once a fix is available, and we will credit the
+reporter unless they prefer to remain anonymous. If a fix cannot be
+delivered within the target window, we will communicate the revised
+timeline and any interim mitigations to the reporter.
+
+### Related Documentation
+
+- [Security Review Template](docs/SECURITY_REVIEW_TEMPLATE.md) — checklist used for security reviews of changes
+- [Contract Maintenance Policy](docs/CONTRACT_MAINTENANCE_POLICY.md) — supported versions and upgrade expectations
+- [WASM Binary Reproducibility Policy](docs/WASM_REPRODUCIBILITY_POLICY.md) — verifying released artifacts against build inputs
