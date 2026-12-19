@@ -15,6 +15,7 @@ expertise help make this project better for everyone in the Stellar ecosystem.
 - [Pull Request Guidelines](#pull-request-guidelines)
 - [Testing Guidelines](#testing-guidelines)
 - [Dependency Hygiene](#-dependency-hygiene)
+- [Local Tooling](#-local-tooling)
 - [Documentation Guidelines](#documentation-guidelines)
 - [Security Guidelines](#security-guidelines)
 - [SLAError Addition Workflow](#slaerror-addition-workflow)
@@ -529,6 +530,70 @@ just ci
 > the nightly Rust toolchain. The `just udeps` recipe handles this automatically
 > by invoking `cargo +nightly-2026-02-01 udeps` (pinned for ethnum 1.5.0
 > compatibility — see the recipe comment).
+
+## 🛠️ Local Tooling
+
+These tools are optional for local development. They do not change any CI
+workflow behavior; CI continues to run the checks it already runs.
+
+### Pinned Rust Toolchain
+
+The repository pins Rust `1.94.1` in [`rust-toolchain.toml`](rust-toolchain.toml)
+(including the `rustfmt` and `clippy` components and the
+`wasm32-unknown-unknown` target). `rustup` reads this file automatically, so
+every `cargo` command run from the repository root uses the same compiler
+version as CI — no manual `rustup override` is needed.
+
+```bash
+# Confirm the active toolchain matches the pin
+rustc --version   # should report 1.94.1
+```
+
+If you need to install it explicitly, run `rustup toolchain install 1.94.1`
+(or simply `just bootstrap`).
+
+### Pre-Commit Hooks (fmt / clippy)
+
+An optional [`.pre-commit-config.yaml`](.pre-commit-config.yaml) is provided to
+catch formatting and lint issues before you push. It is opt-in and only runs
+locally.
+
+```bash
+# One-time install (requires pre-commit: https://pre-commit.com)
+pip install pre-commit
+pre-commit install
+
+# Run the hooks manually against all files
+pre-commit run --all-files
+```
+
+The hooks run `cargo fmt -- --check` and `cargo clippy -- -D warnings` against
+the contract crate. To skip them for a single commit, use
+`git commit --no-verify`.
+
+### Dependency Policy Checks (`cargo deny`)
+
+[`deny.toml`](deny.toml) configures license, advisory, and banned-crate checks
+for Rust dependencies. Run it locally with:
+
+```bash
+# One-time install
+cargo install cargo-deny --locked
+
+# Run all checks (licenses, advisories, bans, sources)
+cd apexchainx_calculator
+cargo deny check
+```
+
+You can scope a run to a single check, e.g. `cargo deny check advisories` or
+`cargo deny check licenses`.
+
+### Local Fuzz Targets
+
+Fuzz targets live under `apexchainx_calculator/fuzz/`. Each target is listed
+with an example invocation and its expected runtime in
+[`apexchainx_calculator/fuzz/README.md`](apexchainx_calculator/fuzz/README.md).
+Fuzzing is a local-only activity and is not part of CI.
 
 ## 📚 Documentation Guidelines
 
