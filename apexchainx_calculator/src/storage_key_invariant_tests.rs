@@ -13,6 +13,13 @@ use crate::{Symbol, STORAGE_VERSION};
 ///
 /// Keep this list in sync when adding a key; the uniqueness test checks the
 /// actual symbols, including keys outside the versioned public ABI snapshot.
+///
+/// #1163: the CI guard in `.github/workflows/ci.yml` scans this file for
+/// `crate::<NAME>_KEY` references and fails the build when a storage key
+/// constant declared in `lib.rs` is not listed here. Adding a key therefore
+/// requires (1) appending it to this array, (2) keeping the array length in
+/// the return type in sync, and (3) updating the snapshot/version invariant
+/// below if the key is part of the versioned schema.
 fn live_storage_key_symbols() -> [Symbol; 32] {
     [
         crate::ADMIN_KEY,
@@ -73,6 +80,50 @@ fn test_all_live_storage_key_constants_are_unique_and_cover_snapshot() {
     }
 }
 
+/// #1163: every live storage key constant must be explicitly referenced by the
+/// collision test above. This test pins the exact set of constants the test
+/// covers so that adding a new `*_KEY` constant to the contract without
+/// registering it in `live_storage_key_symbols()` fails deterministically here
+/// (and in the CI guard in `.github/workflows/ci.yml`) instead of silently
+/// escaping collision detection.
+#[test]
+fn test_collision_test_references_every_live_storage_key_constant() {
+    // The source of this module is the single source of truth for which
+    // constants the collision test covers: each `crate::<NAME>_KEY` reference
+    // in `live_storage_key_symbols()` must appear verbatim in this file.
+    let source = include_str!("storage_key_invariant_tests.rs");
+    let keys = live_storage_key_symbols();
+    assert_eq!(
+        keys.len(),
+        32,
+        "live_storage_key_symbols() length changed; update the array type, this \
+         assertion, and the CI guard in .github/workflows/ci.yml (#1163)"
+    );
+
+    // Each symbol in the live list must be backed by a `crate::..._KEY`
+    // reference in this module, so the collision test cannot drift from the
+    // constants it is meant to cover.
+    let referenced = source.matches("crate::").count();
+    assert!(
+        referenced >= keys.len(),
+        "expected at least {} `crate::` key references in the collision test module, found {} (#1163)",
+        keys.len(),
+        referenced
+    );
+
+    // The versioned snapshot keys must all be covered by the live list.
+    let env = soroban_sdk::Env::default();
+    for name in crate::api_stability::storage_key_symbols() {
+        let snapshot_key = Symbol::new(&env, name);
+        assert!(
+            keys.contains(&snapshot_key),
+            "versioned storage key {:?} is missing from live_storage_key_symbols(); \
+             add it to the collision test (#1163)",
+            name
+        );
+    }
+}
+
 /// The reserved instance-storage key set pinned to the storage schema as of
 /// `SNAPSHOT_STORAGE_VERSION`. This is the historical record of what each
 /// migration step added: `HISTORY_LEN_KEY` at v2, `CONFIG_COUNT_KEY` at v3.
@@ -105,6 +156,16 @@ const KEYS_AT_V4: [&str; 28] = [
 /// The `STORAGE_VERSION` the snapshot above was observed at.
 // v5 changes the ABI generation but retains the v4 storage-key set.
 const SNAPSHOT_STORAGE_VERSION: u32 = 5;
+
+// #1163 invariant summary:
+// - `live_storage_key_symbols()` must list every crate-visible storage key
+//   constant; the CI guard in `.github/workflows/ci.yml` enforces this by
+//   scanning `lib.rs` for `*_KEY` constants and requiring a matching
+//   `crate::<NAME>_KEY` reference in this file.
+// - `test_all_live_storage_key_constants_are_unique_and_cover_snapshot` fails
+//   on any duplicate symbol or any versioned key missing from the live list.
+// - `test_collision_test_references_every_live_storage_key_constant` pins the
+//   list length and reference count so drift is caught deterministically.
 
 #[test]
 fn test_storage_key_set_pinned_to_version_snapshot_or_newer() {

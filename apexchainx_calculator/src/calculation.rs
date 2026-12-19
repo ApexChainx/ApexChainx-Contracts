@@ -24,6 +24,29 @@
 //!   actually published (e.g. in dry-run simulations).
 //!
 //! See [`crate::event::EventPublisher`] for the event publication abstraction.
+//!
+//! # Integer arithmetic hardening (#1165)
+//!
+//! Every calculation path in this module is explicit about its overflow
+//! semantics:
+//!
+//! - **Reward / penalty amounts** (`compute_result`) use `checked_*` and return
+//!   [`SLAError::InvalidPenaltyAmount`] / [`SLAError::InvalidRewardAmount`] when
+//!   the product or negation would overflow `i128`. No amount is ever silently
+//!   wrapped or clamped.
+//! - **Aggregation counters** (telemetry lanes, `SLAStats`) use
+//!   `saturating_*`/`checked_*` clamping, because a saturated counter is the
+//!   documented "many" value and must never wrap. `SLAStats` saturation emits
+//!   the `stats_sat` event.
+//! - **Derived ratios** (`violation_rate`, `performance_ratio`) clamp to their
+//!   natural range (`0..=100`) and never divide by zero.
+//!
+//! # Severity symbol normalization (#1167)
+//!
+//! All severity symbols are passed through [`normalize_severity_symbol`] before
+//! they are used for config lookup, telemetry routing, or hashing. The rules
+//! are documented on that function; the normalization is idempotent and is
+//! applied uniformly at every entrypoint in this module.
 
 use soroban_sdk::{symbol_short, Address, Env, Symbol, Vec};
 
@@ -34,6 +57,60 @@ use crate::{
     MAX_RECALCS_PER_OUTAGE, PAUSED_KEY, RETENTION_LIMIT_KEY, SEVERITY_CALC_COUNTS_KEY,
     SEVERITY_VIOL_COUNTS_KEY, STATS_KEY, TOTAL_ENTRIES_KEY,
 };
+
+/// Normalizes a severity symbol to its canonical form (#1167).
+///
+/// # Canonical normalization rules
+///
+/// 1. **Case folding** — ASCII uppercase letters are folded to lowercase
+///    (`"CRITICAL"` → `"critical"`).
+/// 2. **Alias mapping** — well-known aliases are mapped to their canonical
+///    symbol:
+///    - `"crit"` → `"critical"`
+///    - `"high"` → `"critical"`
+///    - `"med"` / `"medium"` → `"major"`
+///    - `"low"` → `"minor"`
+///    - `"info"` / `"informational"` → `"minor"`
+/// 3. **Whitespace trimming** — leading/trailing ASCII whitespace is removed
+///    before the rules above are applied.
+/// 4. **Custom severities** — any symbol that is not a canonical severity or a
+///    known alias is returned lowercased and trimmed, unchanged otherwise, so
+///    custom severities keep working.
+///
+/// The function is **idempotent**: `normalize(normalize(s)) == normalize(s)`.
+/// It never fails; malformed or empty symbols are returned as-is (after
+/// trimming/case folding) and are rejected later by config lookup with
+/// [`SLAError::InvalidSeverity`] (or treated as a custom severity).
+///
+/// This helper is applied uniformly at every entrypoint in this module:
+/// `calculate_sla`, `calculate_sla_view`, `record_severity_telemetry`, and
+/// `record_custom_severity_telemetry`.
+pub fn normalize_severity_symbol(severity: &Symbol) -> Symbol {
+    let raw = severity.to_string();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return severity.clone();
+    }
+
+    // Case-fold ASCII uppercase to lowercase into a fixed-size stack buffer so
+    // no heap allocation is required inside the contract.
+    let mut buf = [0u8; 32];
+    let bytes = trimmed.as_bytes();
+    let len = bytes.len().min(buf.len());
+    for (i, b) in bytes.iter().take(len).enumerate() {
+        buf[i] = b.to_ascii_lowercase();
+    }
+    let lowered = core::str::from_utf8(&buf[..len]).unwrap_or(trimmed);
+
+    let canonical = match lowered {
+        "crit" | "high" => "critical",
+        "med" | "medium" => "major",
+        "low" | "info" | "informational" => "minor",
+        other => other,
+    };
+
+    Symbol::new(severity.env(), canonical)
+}
 
 /// Calculate the SLA outcome for an outage event (delegated implementation).
 ///
@@ -51,6 +128,12 @@ use crate::{
 ///
 /// Phases 1-3 constitute the **business logic** boundary. Phase 4 is the sole
 /// **side-effect** phase and never alters the returned `SLAResult`.
+///
+/// # Severity normalization (#1167)
+///
+/// The incoming `severity` is normalized with [`normalize_severity_symbol`]
+/// before config lookup, hashing, telemetry routing, and event publication, so
+/// aliases and mixed-case symbols resolve to the same canonical severity.
 pub fn calculate_sla(
     env: &Env,
     caller: &Address,
@@ -66,6 +149,7 @@ pub fn calculate_sla(
     require_not_paused(env)?;
     crate::SLACalculatorContract::require_operator(env, caller)?;
 
+    let severity = normalize_severity_symbol(&severity);
     let cfg = crate::SLACalculatorContract::load_config(env, &severity)?;
     let config_version_hash = crate::SLACalculatorContract::compute_severity_config_hash(env, &severity)?;
 
@@ -170,6 +254,8 @@ pub fn calculate_sla(
 ///
 /// - `mttr_minutes` must be ≤ `MAX_MTTR` (525,600 minutes / 365 days). Values
 ///   exceeding this bound are rejected with `InvalidInput`. (#560)
+/// - `severity` is normalized with [`normalize_severity_symbol`] before config
+///   lookup, matching `calculate_sla` (#1167).
 pub fn calculate_sla_view(
     env: &Env,
     outage_id: Symbol,
@@ -180,6 +266,7 @@ pub fn calculate_sla_view(
     if mttr_minutes > MAX_MTTR {
         return Err(SLAError::InvalidInput);
     }
+    let severity = normalize_severity_symbol(&severity);
     let cfg = crate::SLACalculatorContract::load_config(env, &severity)?;
     let config_version_hash = crate::SLACalculatorContract::compute_severity_config_hash(env, &severity)?;
 
@@ -293,6 +380,24 @@ fn require_not_paused(env: &Env) -> Result<(), SLAError> {
 
 /// Computes the SLA result (met/violated, reward/penalty, rating) from inputs.
 /// Pure function — no state reads or writes.
+///
+/// # Overflow semantics (#1165)
+///
+/// - **Violation path**: `overtime * penalty_per_minute` and its negation are
+///   computed with `checked_mul` / `checked_neg`. Any overflow, or a result
+///   that is not strictly negative, returns [`SLAError::InvalidPenaltyAmount`].
+/// - **Met path**: `reward_base * multiplier` is computed with `checked_mul`
+///   and divided by 100 with `checked_div` (the divisor is the constant 100, so
+///   it cannot be zero). Any overflow, or a non-positive result, returns
+///   [`SLAError::InvalidRewardAmount`].
+/// - **Performance ratio**: `mttr_minutes * 100` is computed in `u64` with
+///   `checked_mul`; since `mttr_minutes <= MAX_MTTR` (525,600) the product is
+///   at most 52,560,000 and cannot overflow, but the checked form is used so
+///   the invariant is explicit. A zero threshold yields a ratio of 0 rather
+///   than a division-by-zero panic.
+///
+/// No amount is ever wrapped or clamped: overflow is always surfaced as an
+/// explicit error.
 pub fn compute_result(
     outage_id: Symbol,
     mttr_minutes: u32,
@@ -303,6 +408,7 @@ pub fn compute_result(
     let threshold = cfg.threshold_minutes;
 
     if mttr_minutes > threshold {
+        // `mttr_minutes > threshold` guarantees the subtraction cannot underflow.
         let overtime = (mttr_minutes - threshold) as i128;
         let penalty = match overtime.checked_mul(cfg.penalty_per_minute) {
             Some(val) => val,
@@ -328,8 +434,11 @@ pub fn compute_result(
             recorded_at,
         })
     } else {
-        let performance_ratio = (mttr_minutes as u64 * 100)
-            .checked_div(threshold as u64)
+        // `mttr_minutes <= MAX_MTTR`, so `mttr_minutes * 100` fits in u64; the
+        // checked form documents the invariant and avoids any silent wrap.
+        let performance_ratio = (mttr_minutes as u64)
+            .checked_mul(100)
+            .and_then(|scaled| scaled.checked_div(threshold as u64))
             .unwrap_or(0);
 
         let (multiplier, rating) = if performance_ratio < 50 {
@@ -341,7 +450,10 @@ pub fn compute_result(
         };
 
         let reward = match cfg.reward_base.checked_mul(multiplier as i128) {
-            Some(val) => val.div_euclid(100),
+            Some(val) => match val.checked_div(100) {
+                Some(quotient) => quotient,
+                None => return Err(SLAError::InvalidRewardAmount),
+            },
             None => return Err(SLAError::InvalidRewardAmount),
         };
         if reward <= 0 {
@@ -404,11 +516,17 @@ fn set_count_lane(packed: u128, index: u32, value: u32) -> u128 {
 /// Each severity lane is a `u32`. Increments use `saturating_add(1)`, so a lane
 /// saturates at `u32::MAX` rather than wrapping (release) or panicking (debug).
 /// `u32::MAX` is treated as "many" and is never reset to zero by overflow.
+///
+/// ### Severity normalization (#1167)
+/// `severity` is normalized with [`normalize_severity_symbol`] before lane
+/// routing, so aliases and mixed-case symbols land in the same canonical lane
+/// as `calculate_sla` / `calculate_sla_view`.
 pub fn record_severity_telemetry(env: &Env, severity: &Symbol, met: bool) {
+    let severity = normalize_severity_symbol(severity);
     // Custom severities have no canonical lane; route them to the dedicated
     // `CUSTEL` bucket so a custom calculation can never pollute the critical
     // (index 0) lane. (#559)
-    let Some(index) = crate::SLACalculatorContract::canonical_severity_index(severity) else {
+    let Some(index) = crate::SLACalculatorContract::canonical_severity_index(&severity) else {
         record_custom_severity_telemetry(env, met);
         return;
     };
@@ -474,6 +592,10 @@ pub fn record_severity_telemetry(env: &Env, severity: &Symbol, met: bool) {
 ///
 /// Counters are `u32` lanes incremented with `saturating_add(1)` and reset
 /// lazily once 7 days (604,800 s) elapse since the lane's own timestamp.
+///
+/// This bucket is shared by all custom severities; the severity symbol itself
+/// is normalized by the caller ([`record_severity_telemetry`]) before routing
+/// here (#1167).
 pub fn record_custom_severity_telemetry(env: &Env, met: bool) {
     let mut counters = load_counts(env, &CUSTOM_TELEMETRY_KEY);
     let now = env.ledger().timestamp();
@@ -508,6 +630,18 @@ pub fn record_custom_severity_telemetry(env: &Env, met: bool) {
 }
 
 /// Increments the cumulative SLA statistics, emitting `stats_sat` on overflow.
+///
+/// # Overflow semantics (#1165)
+///
+/// - `total_calculations` / `total_violations` are `u64` counters incremented
+///   with `checked_add(1)`; on overflow they clamp to `u64::MAX` and emit the
+///   `stats_sat` event.
+/// - `total_rewards` / `total_penalties` are `i128` accumulators updated with
+///   `checked_add`; on overflow they clamp to `i128::MAX` (positive increment)
+///   or `i128::MIN` (negative increment) and emit `stats_sat`.
+///
+/// Clamping (rather than returning an error) is the intended semantic here:
+/// stats are best-effort aggregates and a saturated counter must never wrap.
 pub fn increment_stats(env: &Env, met: bool, reward: i128, penalty: i128) {
     let mut stats: SLAStats = env.storage().instance().get(&STATS_KEY).unwrap_or(SLAStats {
         total_calculations: 0,
@@ -625,4 +759,174 @@ fn publish_duplicate_input_event(env: &Env, severity: Symbol, existing: &SLAResu
             existing.recorded_at,
         ),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soroban_sdk::testutils::Ledger;
+
+    fn cfg(threshold: u32, reward_base: i128, penalty_per_minute: i128) -> SLAConfig {
+        SLAConfig {
+            threshold_minutes: threshold,
+            reward_base,
+            penalty_per_minute,
+        }
+    }
+
+    // ── #1165: integer arithmetic hardening ────────────────────────────
+
+    #[test]
+    fn compute_result_penalty_overflow_returns_error() {
+        let c = cfg(10, 100, i128::MAX);
+        let res = compute_result(
+            symbol_short!("o1"),
+            20,
+            &c,
+            1,
+            env_timestamp(),
+        );
+        assert_eq!(res, Err(SLAError::InvalidPenaltyAmount));
+    }
+
+    #[test]
+    fn compute_result_penalty_negation_overflow_returns_error() {
+        // overtime = 1, penalty_per_minute = i128::MIN → product is i128::MIN,
+        // whose negation overflows.
+        let c = cfg(10, 100, i128::MIN);
+        let res = compute_result(
+            symbol_short!("o1"),
+            11,
+            &c,
+            1,
+            env_timestamp(),
+        );
+        assert_eq!(res, Err(SLAError::InvalidPenaltyAmount));
+    }
+
+    #[test]
+    fn compute_result_reward_overflow_returns_error() {
+        let c = cfg(100, i128::MAX, 1);
+        let res = compute_result(
+            symbol_short!("o1"),
+            10,
+            &c,
+            1,
+            env_timestamp(),
+        );
+        assert_eq!(res, Err(SLAError::InvalidRewardAmount));
+    }
+
+    #[test]
+    fn compute_result_zero_threshold_does_not_panic() {
+        let c = cfg(0, 100, 1);
+        // mttr_minutes == threshold == 0 → met path, ratio falls back to 0.
+        let res = compute_result(
+            symbol_short!("o1"),
+            0,
+            &c,
+            1,
+            env_timestamp(),
+        );
+        assert!(res.is_ok());
+    }
+
+    #[test]
+    fn compute_result_max_mttr_is_safe() {
+        let c = cfg(MAX_MTTR, 100, 1);
+        let res = compute_result(
+            symbol_short!("o1"),
+            MAX_MTTR,
+            &c,
+            1,
+            env_timestamp(),
+        );
+        assert!(res.is_ok());
+    }
+
+    #[test]
+    fn increment_stats_saturates_on_overflow() {
+        let env = Env::default();
+        env.storage().instance().set(
+            &STATS_KEY,
+            &SLAStats {
+                total_calculations: u64::MAX,
+                total_violations: u64::MAX,
+                total_rewards: i128::MAX,
+                total_penalties: i128::MIN,
+            },
+        );
+        increment_stats(&env, true, 1, 0);
+        let stats: SLAStats = env.storage().instance().get(&STATS_KEY).unwrap();
+        assert_eq!(stats.total_calculations, u64::MAX);
+        assert_eq!(stats.total_rewards, i128::MAX);
+
+        increment_stats(&env, false, 0, -1);
+        let stats: SLAStats = env.storage().instance().get(&STATS_KEY).unwrap();
+        assert_eq!(stats.total_violations, u64::MAX);
+        assert_eq!(stats.total_penalties, i128::MIN);
+    }
+
+    #[test]
+    fn telemetry_lane_saturates_at_u32_max() {
+        let env = Env::default();
+        let packed = set_count_lane(0u128, 0, u32::MAX);
+        env.storage().instance().set(&SEVERITY_CALC_COUNTS_KEY, &packed);
+        record_severity_telemetry(&env, &symbol_short!("critical"), true);
+        let after = load_counts(&env, &SEVERITY_CALC_COUNTS_KEY);
+        assert_eq!(count_lane(after, 0), u32::MAX);
+    }
+
+    // ── #1167: severity symbol normalization ───────────────────────────
+
+    #[test]
+    fn normalize_is_idempotent_and_case_folds() {
+        let env = Env::default();
+        let s = Symbol::new(&env, "CRITICAL");
+        let n = normalize_severity_symbol(&s);
+        assert_eq!(n, symbol_short!("critical"));
+        assert_eq!(normalize_severity_symbol(&n), n);
+    }
+
+    #[test]
+    fn normalize_maps_aliases() {
+        let env = Env::default();
+        assert_eq!(
+            normalize_severity_symbol(&Symbol::new(&env, "crit")),
+            symbol_short!("critical")
+        );
+        assert_eq!(
+            normalize_severity_symbol(&Symbol::new(&env, "HIGH")),
+            symbol_short!("critical")
+        );
+        assert_eq!(
+            normalize_severity_symbol(&Symbol::new(&env, "med")),
+            symbol_short!("major")
+        );
+        assert_eq!(
+            normalize_severity_symbol(&Symbol::new(&env, "LOW")),
+            symbol_short!("minor")
+        );
+    }
+
+    #[test]
+    fn normalize_preserves_custom_severity() {
+        let env = Env::default();
+        let s = Symbol::new(&env, "MyCustom");
+        assert_eq!(
+            normalize_severity_symbol(&s),
+            Symbol::new(&env, "mycustom")
+        );
+    }
+
+    #[test]
+    fn normalize_handles_empty_symbol() {
+        let env = Env::default();
+        let s = Symbol::new(&env, "");
+        assert_eq!(normalize_severity_symbol(&s), s);
+    }
+
+    fn env_timestamp() -> u64 {
+        0
+    }
 }
