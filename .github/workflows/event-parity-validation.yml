@@ -10,12 +10,18 @@ on:
 permissions:
   contents: read
 
+# Issue #1151: PRs fail when event schema definitions change without a
+# corresponding committed snapshot or explicit version update. The gate below
+# compares the schema sources against the committed snapshot artifacts using
+# the pinned toolchain and local snapshot tooling only (no network access).
 jobs:
   acceptance:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@1.94.1
         with:
           targets: wasm32-unknown-unknown
@@ -37,6 +43,48 @@ jobs:
         run: |
           git diff --exit-code -- ts/fixtures ts/generated
           test -z "$(git ls-files --others --exclude-standard -- ts/fixtures ts/generated)"
+      - name: Event schema snapshots are current (#1151)
+        shell: bash
+        run: |
+          set -euo pipefail
+          SCHEMA_SOURCES=(
+            "apexchainx_calculator/src/event_schema.rs"
+            "ts/fixtures"
+            "ts/generated"
+          )
+          SNAPSHOT_PATHS=(
+            "ts/fixtures"
+            "ts/generated"
+          )
+          BASE_REF="origin/${GITHUB_BASE_REF:-main}"
+          if ! git rev-parse --verify --quiet "${BASE_REF}" >/dev/null; then
+            echo "::warning::Base ref ${BASE_REF} unavailable; comparing against HEAD~1"
+            BASE_REF="HEAD~1"
+          fi
+          changed_schema=0
+          for path in "${SCHEMA_SOURCES[@]}"; do
+            if ! git diff --quiet "${BASE_REF}"...HEAD -- "${path}"; then
+              changed_schema=1
+              echo "Schema source changed: ${path}"
+            fi
+          done
+          if [ "${changed_schema}" -eq 0 ]; then
+            echo "No event schema changes detected; snapshot gate satisfied."
+            exit 0
+          fi
+          changed_snapshot=0
+          for path in "${SNAPSHOT_PATHS[@]}"; do
+            if ! git diff --quiet "${BASE_REF}"...HEAD -- "${path}"; then
+              changed_snapshot=1
+              echo "Snapshot artifact updated: ${path}"
+            fi
+          done
+          if [ "${changed_snapshot}" -eq 0 ]; then
+            echo "::error::Event schema definitions changed without a committed snapshot or explicit version update (#1151)."
+            echo "Regenerate snapshots (e.g. via scripts/normalize-snapshots.js) and review the diff with scripts/diff-snapshots.ts before merging."
+            exit 1
+          fi
+          echo "Event schema changes are accompanied by snapshot updates; gate satisfied."
       - name: TypeScript parity and manifest coverage
         shell: bash
         run: |

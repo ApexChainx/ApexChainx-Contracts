@@ -74,17 +74,24 @@ jobs:
           set -o pipefail
           cargo check 2>&1 | tee check.log || (echo "=== Cargo check failed ===" && cat check.log && exit 1)
 
-      - name: Format check
+      # Issue #1148: Format gate for the calculator workspace. Runs `cargo fmt
+      # --all` in check mode so every crate/target in the workspace is covered
+      # (not just the default package), using the pinned 1.94.1 toolchain and
+      # rustfmt component installed above. Deterministic and reproducible: no
+      # formatting is applied, only verified, and drift fails the job with the
+      # offending diff printed.
+      - name: Format check (calculator workspace)
         working-directory: apexchainx_calculator
         run: |
-          cargo fmt -- --check --color=always 2>&1 | tee fmt_output.log
+          set -o pipefail
+          cargo fmt --all -- --check --color=always 2>&1 | tee fmt_output.log
           if [ ${PIPESTATUS[0]} -ne 0 ]; then
             echo ""
             echo "=== Formatting diff ==="
-            cargo fmt -- --check 2>&1 || true
+            cargo fmt --all -- --check 2>&1 || true
             git diff -- '*.rs' || true
             echo ""
-            echo "Run 'cargo fmt' locally to fix."
+            echo "Run 'cargo fmt --all' locally to fix."
             exit 1
           fi
 
