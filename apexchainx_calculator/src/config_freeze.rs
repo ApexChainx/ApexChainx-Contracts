@@ -19,6 +19,45 @@
 //! | **Freeze**| `FREEZE_KEY` | Config writes only: `set_config`,             | calculate_sla, read queries,    | Admin        |
 //! |           |              | governance proposals/accepts, operator changes| governance non-config calls     |              |
 //!
+//! ## Admin operation matrix (Issue #1168)
+//!
+//! The table below is the authoritative audit of every admin operation in the
+//! contract against both guards. "Blocked" means the call panics with the
+//! guard's error (`#16` = `ConfigFrozen`, `#17` = `ContractPaused`); "Allowed"
+//! means the guard does not reject the call (other checks, e.g. auth or
+//! validation, still apply).
+//!
+//! | Admin operation            | During Pause | During Freeze | Notes                                        |
+//! |----------------------------|--------------|---------------|----------------------------------------------|
+//! | `freeze_config`            | Blocked      | Allowed       | Pause blocks all mutations; freeze is idempotent |
+//! | `unfreeze_config`          | Blocked      | Allowed       | Must be able to lift a freeze while paused? No — unpause first |
+//! | `set_config`               | Blocked      | Blocked       | Guarded by both `require_not_paused` and `require_not_frozen` |
+//! | `set_custom_severity`      | Blocked      | Blocked       | Config write; guarded by both                |
+//! | `remove_custom_severity`   | Blocked      | Blocked       | Config write; guarded by both                |
+//! | `set_operator`             | Blocked      | Blocked       | Operator change; guarded by both             |
+//! | `propose_admin`            | Blocked      | Blocked       | Governance transition; guarded by both       |
+//! | `accept_admin`             | Blocked      | Blocked       | Governance transition; guarded by both       |
+//! | `renounce_admin`           | Blocked      | Blocked       | Governance transition; guarded by both       |
+//! | `propose_operator`         | Blocked      | Blocked       | Governance transition; guarded by both       |
+//! | `accept_operator`          | Blocked      | Blocked       | Governance transition; guarded by both       |
+//! | `set_retention_limit`      | Blocked      | Blocked       | Config write; guarded by both                |
+//! | `prune_history`            | Blocked      | Blocked       | State mutation; guarded by both              |
+//! | `calculate_sla`            | Blocked      | Allowed       | Only `require_not_paused`; freeze is narrower |
+//! | Read-only queries (`get_*`, `is_*`) | Allowed | Allowed | Never guarded                        |
+//!
+//! ### Invariants
+//!
+//! - **Pause is strictly stronger than freeze.** Every operation blocked by
+//!   freeze is also blocked by pause. There is no admin operation that freeze
+//!   blocks but pause allows.
+//! - **Freeze never blocks reads or SLA calculation.** Freeze gates only
+//!   `require_not_frozen` call sites.
+//! - **Freeze/unfreeze remain callable while frozen** (idempotent no-ops) so an
+//!   admin can always lift a freeze. While *paused*, however, they are blocked
+//!   like every other mutation — the admin must `unpause` first.
+//! - **No new errors are introduced by this audit.** The existing
+//!   `SLAError::ConfigFrozen` (`#16`) and pause error (`#17`) are reused.
+//!
 //! ## When to use Pause
 //! Use `pause` when you need to **halt all mutations** — typically during a live
 //! incident where the contract must be fully read-only while you diagnose. Pause
@@ -273,5 +312,136 @@ mod tests {
         client.set_custom_severity(&admin, &soroban_sdk::symbol_short!("bronze"), &45, &15, &500);
         client.freeze_config(&admin);
         client.remove_custom_severity(&admin, &soroban_sdk::symbol_short!("bronze"));
+    }
+
+    // ---------------------------------------------------------------------
+    // Issue #1168: pause/freeze interaction matrix for admin operations.
+    // ---------------------------------------------------------------------
+
+    /// Freeze is idempotent and remains callable while frozen (no-op returns
+    /// false), so an admin can always lift a freeze.
+    #[test]
+    fn test_freeze_and_unfreeze_allowed_while_frozen() {
+        let (env, client, _admin, _operator) = setup();
+        env.as_contract(&client.address, || {
+            assert!(super::freeze_config(&env));
+            // Already frozen: idempotent no-op, still allowed.
+            assert!(!super::freeze_config(&env));
+            // Unfreeze is allowed while frozen.
+            assert!(super::unfreeze_config(&env));
+            assert!(!super::is_config_frozen(&env));
+        });
+    }
+
+    /// Pause blocks freeze/unfreeze like every other mutation: the admin must
+    /// unpause before the freeze flag can be changed.
+    #[test]
+    #[should_panic(expected = "#17")]
+    fn test_freeze_blocked_while_paused() {
+        let (_env, client, admin, _operator) = setup();
+        client.pause(&admin);
+        client.freeze_config(&admin);
+    }
+
+    #[test]
+    #[should_panic(expected = "#17")]
+    fn test_unfreeze_blocked_while_paused() {
+        let (_env, client, admin, _operator) = setup();
+        client.freeze_config(&admin);
+        client.pause(&admin);
+        client.unfreeze_config(&admin);
+    }
+
+    /// Pause blocks calculate_sla, unlike freeze which allows it.
+    #[test]
+    #[should_panic(expected = "#17")]
+    fn test_pause_blocks_calculate_sla() {
+        let (_env, client, admin, operator) = setup();
+        client.pause(&admin);
+        client.calculate_sla(
+            &operator,
+            &soroban_sdk::symbol_short!("INC001"),
+            &soroban_sdk::symbol_short!("critical"),
+            &30u32,
+        );
+    }
+
+    /// Pause blocks config writes (set_config).
+    #[test]
+    #[should_panic(expected = "#17")]
+    fn test_set_config_blocked_while_paused() {
+        let (_env, client, admin, _operator) = setup();
+        client.pause(&admin);
+        client.set_config(&admin, &soroban_sdk::symbol_short!("critical"), &15, &100, &750);
+    }
+
+    /// Pause blocks custom severity writes.
+    #[test]
+    #[should_panic(expected = "#17")]
+    fn test_set_custom_severity_blocked_while_paused() {
+        let (_env, client, admin, _operator) = setup();
+        client.pause(&admin);
+        client.set_custom_severity(&admin, &soroban_sdk::symbol_short!("bronze"), &45, &15, &500);
+    }
+
+    /// Pause blocks custom severity removal.
+    #[test]
+    #[should_panic(expected = "#17")]
+    fn test_remove_custom_severity_blocked_while_paused() {
+        let (_env, client, admin, _operator) = setup();
+        client.set_custom_severity(&admin, &soroban_sdk::symbol_short!("bronze"), &45, &15, &500);
+        client.pause(&admin);
+        client.remove_custom_severity(&admin, &soroban_sdk::symbol_short!("bronze"));
+    }
+
+    /// Pause blocks operator changes.
+    #[test]
+    #[should_panic(expected = "#17")]
+    fn test_set_operator_blocked_while_paused() {
+        let (_env, client, admin, _operator) = setup();
+        let new_op = Address::generate(&_env);
+        client.pause(&admin);
+        client.set_operator(&admin, &new_op);
+    }
+
+    /// Pause blocks governance transitions (propose_admin).
+    #[test]
+    #[should_panic(expected = "#17")]
+    fn test_propose_admin_blocked_while_paused() {
+        let (_env, client, admin, _operator) = setup();
+        let new_admin = Address::generate(&_env);
+        client.pause(&admin);
+        client.propose_admin(&admin, &new_admin);
+    }
+
+    /// Pause blocks governance transitions (renounce_admin).
+    #[test]
+    #[should_panic(expected = "#17")]
+    fn test_renounce_admin_blocked_while_paused() {
+        let (_env, client, admin, _operator) = setup();
+        client.pause(&admin);
+        client.renounce_admin(&admin);
+    }
+
+    /// Pause blocks governance transitions (propose_operator).
+    #[test]
+    #[should_panic(expected = "#17")]
+    fn test_propose_operator_blocked_while_paused() {
+        let (_env, client, admin, _operator) = setup();
+        let new_op = Address::generate(&_env);
+        client.pause(&admin);
+        client.propose_operator(&admin, &new_op);
+    }
+
+    /// Read-only queries remain allowed during both pause and freeze.
+    #[test]
+    fn test_read_only_queries_allowed_during_pause_and_freeze() {
+        let (_env, client, admin, _operator) = setup();
+        client.freeze_config(&admin);
+        assert!(client.is_config_frozen());
+        client.unfreeze_config(&admin);
+        client.pause(&admin);
+        // is_config_frozen is a read-only view and must not be guarded.
+        assert!(!client.is_config_frozen());
     }
 }
