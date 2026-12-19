@@ -294,6 +294,55 @@ Always review the diff before committing updated snapshots.
 
 ---
 
+## Running All Contract Checks Locally
+
+If you prefer a single command that mirrors the CI contract checks, use the
+local check script:
+
+```bash
+./scripts/run-all-checks.sh
+```
+
+The script runs, in order:
+
+1. **Format** — `cargo fmt --check`
+2. **Clippy** — `cargo clippy --all-targets -- -D warnings`
+3. **Tests** — `cargo test --lib`
+4. **WASM build and size check** — builds the `wasm32-unknown-unknown` artifact
+   and verifies it stays within the configured size budget
+5. **No-std compliance** — the `check-no-std.sh` check
+6. **Orphan-module lint** — fails if a `.rs` file is not declared as a module
+
+It exits non-zero on the first failure, so a green run means your change
+satisfies the same contract checks CI gates on. Use it before opening a PR
+when you don't want to run the individual `just` recipes one by one.
+
+### Makefile Targets
+
+A `Makefile` at the repository root provides thin wrappers around the most
+common Soroban tasks. They are equivalent to the corresponding `just` recipes
+and are provided as an alternative for contributors who prefer `make`:
+
+| Make target | Equivalent `just` recipe | What it does |
+|-------------|--------------------------|--------------|
+| `make test` | `just test` | Runs the Rust library test suite (`cargo test --lib`) |
+| `make fmt` | `just fmt` | Formats the code with `cargo fmt` |
+| `make clippy` | `just lint` | Runs clippy with `-D warnings` |
+| `make wasm` | `just wasm` | Builds the contract WASM artifact |
+
+```bash
+make test
+make fmt
+make clippy
+make wasm
+```
+
+Both `just` and `make` invoke the same underlying `cargo` commands, so the
+result is identical either way. Pick whichever you prefer — the `just`
+recipes remain the canonical reference and are what CI mirrors.
+
+---
+
 ## Opening a Pull Request
 
 1. **Push your branch** to your fork:
@@ -358,7 +407,7 @@ Always review the diff before committing updated snapshots.
 
 > **Note:** CI triggers are currently disabled in the repository. Your PR may
 > not show CI status. Maintainers may run CI manually or ask you to verify
-> locally with `just ci`.
+> locally with `just ci` (or `./scripts/run-all-checks.sh`).
 
 ---
 
@@ -378,11 +427,12 @@ Always review the diff before committing updated snapshots.
 |----------------|----------|
 | Set up the environment | `just bootstrap` |
 | Run all CI checks | `just ci` |
-| Run tests | `just test` |
+| Run all contract checks (single script) | `./scripts/run-all-checks.sh` |
+| Run tests | `just test` or `make test` |
 | Run fuzz tests | `just fuzz` |
-| Check formatting | `just fmt-check` |
-| Run clippy | `just lint` |
-| Build WASM | `just wasm` |
+| Check formatting | `just fmt-check` or `make fmt` |
+| Run clippy | `just lint` or `make clippy` |
+| Build WASM | `just wasm` or `make wasm` |
 | Run TS parity | `just ts-check` |
 
 ---
