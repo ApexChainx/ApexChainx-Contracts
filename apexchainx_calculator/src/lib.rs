@@ -1305,14 +1305,48 @@ impl SLACalculatorContract {
     // Initialisation
     // -------------------------------------------------------------------
 
-    /// Deploy the contract.
+    /// Deploy and initialise the contract.
+    ///
     /// `admin`    – may update config, pause/unpause, and assign the operator.
     /// `operator` – may call `calculate_sla`.
+    ///
+    /// # Authorization
+    ///
+    /// Requires the Soroban auth frame of `admin`, and of `operator` when it is
+    /// a distinct address. Callable only once: a second call returns
+    /// [`SLAError::AlreadyInitialized`]. See `docs/AUTH_MODEL.md` for the full
+    /// role matrix.
+    ///
+    /// # Pause state
+    ///
+    /// Not gated by the pause flag (the flag does not exist yet). Initialisation
+    /// always leaves the contract **unpaused**.
+    ///
+    /// # State side effects
+    ///
+    /// Writes to instance storage: `ADMIN_KEY`, `OPERATOR_KEY`, `PAUSED_KEY`
+    /// (`false`), zeroed `STATS_KEY`, the four `SEVERITY_*`/`LAST_*` telemetry
+    /// counters, `HIST_HEAD_KEY`/`HIST_TAIL_KEY`/`HISTORY_LEN_KEY` (`0`),
+    /// `CONFIG_KEY` seeded with the four canonical severities
+    /// (`critical`/`high`/`medium`/`low`), `CONFIG_COUNT_KEY`, an empty
+    /// `CUSTOM_CONFIG_KEY`, and `STORAGE_VERSION_KEY` stamped with
+    /// [`STORAGE_VERSION`].
+    ///
+    /// # Events
+    ///
+    /// Emits none.
     ///
     /// # Role Distinctness & Single-Address Mode
     /// Both `admin` and `operator` signatures are required at initialization. However, `admin` and
     /// `operator` may be set to the same address for single-key / merged-role deployments where
     /// role separation is not required. In this case, both authorization checks are satisfied by a single signature.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// // Pseudocode — adapt to your language/runtime
+    /// contract.initialize(admin_address, operator_address);
+    /// ```
     pub fn initialize(env: Env, admin: Address, operator: Address) -> Result<(), SLAError> {
         if env.storage().instance().has(&ADMIN_KEY) {
             return Err(SLAError::AlreadyInitialized);
@@ -1513,6 +1547,39 @@ impl SLACalculatorContract {
     /// Re-invoking when already current is a safe no-op (idempotent).
     /// If an unknown stored version is encountered the call returns
     /// `VersionMismatch` without mutating any state.
+    ///
+    /// # Authorization
+    ///
+    /// Admin only (`caller` must equal the stored `ADMIN_KEY`; otherwise
+    /// [`SLAError::Unauthorized`]). Returns [`SLAError::NotInitialized`] when
+    /// the contract has never been initialised. Intentionally bypasses
+    /// `check_version` so it is callable while the storage version is stale.
+    ///
+    /// # Pause state
+    ///
+    /// Not blocked while paused — migration must remain possible during an
+    /// incident.
+    ///
+    /// # State side effects
+    ///
+    /// Advances `STORAGE_VERSION_KEY` step by step to [`STORAGE_VERSION`],
+    /// backfilling keys introduced by each version: v0→v1 initialises missing
+    /// defaults (`PAUSED_KEY`, `STATS_KEY`, telemetry counters, `CONFIG_KEY`,
+    /// `CUSTOM_CONFIG_KEY`, `HISTORY_KEY`); v1→v2 backfills `HISTORY_LEN_KEY`;
+    /// v2→v3 converts the legacy `HISTORY_KEY` vector into sharded per-entry
+    /// keys plus the per-outage index and backfills `CONFIG_COUNT_KEY`;
+    /// v3→v4 and v4→v5 only stamp the version. A stored version newer than
+    /// this binary returns [`SLAError::VersionMismatch`] without mutating state.
+    ///
+    /// # Events
+    ///
+    /// Emits `EVENT_MIGRATE_DONE` with `(stored_version, current_version)` when
+    /// a migration actually ran. No event is emitted on the idempotent no-op.
+    ///
+    /// # Related
+    ///
+    /// See [`Self::get_migration_state`], [`Self::get_version_info`] and
+    /// `docs/MIGRATION_STATE_CONSUMPTION.md`.
     pub fn migrate(env: Env, caller: Address) -> Result<(), SLAError> {
         // Require admin without going through check_version (state may be unversioned)
         caller.require_auth();
@@ -1633,6 +1700,23 @@ impl SLACalculatorContract {
     // -------------------------------------------------------------------
 
     /// Returns the current admin address.
+    ///
+    /// # Authorization
+    ///
+    /// Permissionless read — no auth required.
+    ///
+    /// # Pause state
+    ///
+    /// Not blocked while paused. Gated by `check_version`, so it returns
+    /// [`SLAError::VersionMismatch`] on a pre-migration contract.
+    ///
+    /// # State side effects
+    ///
+    /// None (read-only, no events).
+    ///
+    /// # Errors
+    ///
+    /// [`SLAError::NotInitialized`] when the contract has never been initialised.
     pub fn get_admin(env: Env) -> Result<Address, SLAError> {
         Self::check_version(&env)?;
         env.storage()
@@ -1642,6 +1726,22 @@ impl SLACalculatorContract {
     }
 
     /// #28 – Returns the current operator address.
+    ///
+    /// # Authorization
+    ///
+    /// Permissionless read — no auth required.
+    ///
+    /// # Pause state
+    ///
+    /// Not blocked while paused. Gated by `check_version`.
+    ///
+    /// # State side effects
+    ///
+    /// None (read-only, no events).
+    ///
+    /// # Errors
+    ///
+    /// [`SLAError::NotInitialized`] when the contract has never been initialised.
     pub fn get_operator(env: Env) -> Result<Address, SLAError> {
         Self::check_version(&env)?;
         env.storage()
@@ -1663,6 +1763,30 @@ impl SLACalculatorContract {
     /// with an `op_can` event, so a stale handoff can never override this
     /// decision. (#569) For routine rotations, prefer `propose_operator` +
     /// `accept_operator`.
+    ///
+    /// # Authorization
+    ///
+    /// Admin only (`caller` must be the stored admin). See `docs/AUTH_MODEL.md`.
+    ///
+    /// # Pause state
+    ///
+    /// Not blocked while paused — operator rotation stays available during an
+    /// incident.
+    ///
+    /// # State side effects
+    ///
+    /// Overwrites `OPERATOR_KEY` with `new_operator` and removes
+    /// `PENDING_OP_KEY`/`PENDING_OP_TS_KEY` if a proposal was pending.
+    ///
+    /// # Events
+    ///
+    /// Emits `op_can` (only when a pending proposal was cancelled) followed by
+    /// `op_set`.
+    ///
+    /// # Related
+    ///
+    /// Delegates to [`crate::governance::set_operator`]; see also
+    /// [`Self::propose_operator`] and [`Self::accept_operator`].
     pub fn set_operator(env: Env, caller: Address, new_operator: Address) -> Result<(), SLAError> {
         governance::set_operator(&env, &caller, &new_operator)
     }
@@ -1672,12 +1796,56 @@ impl SLACalculatorContract {
     // -------------------------------------------------------------------
 
     /// Propose a new admin. The current admin initiates; the new admin must call `accept_admin`.
+    ///
+    /// # Authorization
+    ///
+    /// Admin only (`caller` must be the stored admin).
+    ///
+    /// # Pause state
+    ///
+    /// Not blocked while paused.
+    ///
+    /// # State side effects
+    ///
+    /// Writes `PENDING_ADMIN_KEY` and `PENDING_ADMIN_TS_KEY` (ledger timestamp),
+    /// superseding any prior pending proposal.
+    ///
+    /// # Events
+    ///
+    /// Emits the admin-proposal event (and a supersede event when replacing an
+    /// existing proposal).
+    ///
+    /// # Related
+    ///
+    /// Delegates to [`crate::governance::propose_admin`]; pair with
+    /// [`Self::accept_admin`] or [`Self::cancel_admin_proposal`].
     pub fn propose_admin(env: Env, caller: Address, new_admin: Address) -> Result<(), SLAError> {
         governance::propose_admin(&env, &caller, &new_admin)
     }
 
     /// Accept a pending admin transfer. Must be called by the proposed new admin.
     /// On success the caller becomes admin and the pending proposal is cleared.
+    ///
+    /// # Authorization
+    ///
+    /// The pending admin only (`caller` must equal `PENDING_ADMIN_KEY`).
+    ///
+    /// # Pause state
+    ///
+    /// Not blocked while paused.
+    ///
+    /// # State side effects
+    ///
+    /// Overwrites `ADMIN_KEY` with `caller` and removes `PENDING_ADMIN_KEY` and
+    /// `PENDING_ADMIN_TS_KEY`.
+    ///
+    /// # Events
+    ///
+    /// Emits the admin-accepted event.
+    ///
+    /// # Related
+    ///
+    /// Delegates to [`crate::governance::accept_admin`].
     pub fn accept_admin(env: Env, caller: Address) -> Result<(), SLAError> {
         governance::accept_admin(&env, &caller)
     }
@@ -1685,16 +1853,65 @@ impl SLACalculatorContract {
     /// Cancel a pending admin transfer. Only the current admin may cancel.
     /// Clears the pending proposal without changing the active admin.
     /// Returns `NoPendingTransfer` if there is nothing to cancel.
+    ///
+    /// # Authorization
+    ///
+    /// Admin only.
+    ///
+    /// # Pause state
+    ///
+    /// Not blocked while paused.
+    ///
+    /// # State side effects
+    ///
+    /// Removes `PENDING_ADMIN_KEY` and `PENDING_ADMIN_TS_KEY`; `ADMIN_KEY` is
+    /// untouched.
+    ///
+    /// # Events
+    ///
+    /// Emits the admin-proposal-cancelled event.
+    ///
+    /// # Related
+    ///
+    /// Delegates to [`crate::governance::cancel_admin_proposal`].
     pub fn cancel_admin_proposal(env: Env, caller: Address) -> Result<(), SLAError> {
         governance::cancel_admin_proposal(&env, &caller)
     }
 
     /// Returns the pending admin address, if any.
+    ///
+    /// # Authorization
+    ///
+    /// Permissionless read — no auth required.
+    ///
+    /// # Pause state
+    ///
+    /// Not blocked while paused.
+    ///
+    /// # State side effects
+    ///
+    /// None (read-only, no events).
     pub fn get_pending_admin(env: Env) -> Result<Option<Address>, SLAError> {
         governance::get_pending_admin(&env)
     }
 
     /// Returns the estimated total storage footprint size in bytes.
+    ///
+    /// # Authorization
+    ///
+    /// Permissionless read — no auth required.
+    ///
+    /// # Pause state
+    ///
+    /// Not blocked while paused.
+    ///
+    /// # State side effects
+    ///
+    /// None (read-only, no events).
+    ///
+    /// # Related
+    ///
+    /// Delegates to [`crate::storage_estimation::get_storage_footprint_estimate`].
     pub fn get_storage_footprint_estimate(env: Env) -> Result<u64, SLAError> {
         storage_estimation::get_storage_footprint_estimate(&env)
     }
@@ -1718,6 +1935,26 @@ impl SLACalculatorContract {
     /// to consent and complete the transfer. Emits `op_prop`. Re-proposing
     /// supersedes any prior pending proposal, emitting `op_sup` first so
     /// indexers can reconstruct the pending-slot history. (#570)
+    ///
+    /// # Authorization
+    ///
+    /// Admin only.
+    ///
+    /// # Pause state
+    ///
+    /// Not blocked while paused.
+    ///
+    /// # State side effects
+    ///
+    /// Writes `PENDING_OP_KEY` and `PENDING_OP_TS_KEY` (ledger timestamp).
+    ///
+    /// # Events
+    ///
+    /// Emits `op_sup` (when superseding a pending proposal) then `op_prop`.
+    ///
+    /// # Related
+    ///
+    /// Delegates to [`crate::governance::propose_operator`].
     pub fn propose_operator(env: Env, caller: Address, new_operator: Address) -> Result<(), SLAError> {
         governance::propose_operator(&env, &caller, &new_operator)
     }
@@ -1725,6 +1962,27 @@ impl SLACalculatorContract {
     /// Accept a pending operator handoff (step 2 of the canonical two-step handoff).
     /// Must be called by the proposed new operator, requiring their explicit consent.
     /// Emits `op_acc`.
+    ///
+    /// # Authorization
+    ///
+    /// The pending operator only (`caller` must equal `PENDING_OP_KEY`).
+    ///
+    /// # Pause state
+    ///
+    /// Not blocked while paused.
+    ///
+    /// # State side effects
+    ///
+    /// Overwrites `OPERATOR_KEY` with `caller` and removes `PENDING_OP_KEY` and
+    /// `PENDING_OP_TS_KEY`.
+    ///
+    /// # Events
+    ///
+    /// Emits `op_acc`.
+    ///
+    /// # Related
+    ///
+    /// Delegates to [`crate::governance::accept_operator`].
     pub fn accept_operator(env: Env, caller: Address) -> Result<(), SLAError> {
         governance::accept_operator(&env, &caller)
     }
@@ -1732,11 +1990,44 @@ impl SLACalculatorContract {
     /// Cancel a pending operator proposal. Only the current admin may cancel.
     /// Clears the pending proposal without changing the active operator.
     /// Returns `NoPendingTransfer` if there is nothing to cancel.
+    ///
+    /// # Authorization
+    ///
+    /// Admin only.
+    ///
+    /// # Pause state
+    ///
+    /// Not blocked while paused.
+    ///
+    /// # State side effects
+    ///
+    /// Removes `PENDING_OP_KEY` and `PENDING_OP_TS_KEY`; `OPERATOR_KEY` is
+    /// untouched.
+    ///
+    /// # Events
+    ///
+    /// Emits `op_can`.
+    ///
+    /// # Related
+    ///
+    /// Delegates to [`crate::governance::cancel_operator_proposal`].
     pub fn cancel_operator_proposal(env: Env, caller: Address) -> Result<(), SLAError> {
         governance::cancel_operator_proposal(&env, &caller)
     }
 
     /// Returns the pending operator address, if any.
+    ///
+    /// # Authorization
+    ///
+    /// Permissionless read — no auth required.
+    ///
+    /// # Pause state
+    ///
+    /// Not blocked while paused.
+    ///
+    /// # State side effects
+    ///
+    /// None (read-only, no events).
     pub fn get_pending_operator(env: Env) -> Result<Option<Address>, SLAError> {
         governance::get_pending_operator(&env)
     }
@@ -1748,6 +2039,27 @@ impl SLACalculatorContract {
     /// Permanently renounce admin authority. This is irreversible: no admin will
     /// exist after this call and admin-gated functions will be permanently locked.
     /// Any pending admin proposal is also cleared.
+    ///
+    /// # Authorization
+    ///
+    /// Admin only.
+    ///
+    /// # Pause state
+    ///
+    /// Not blocked while paused.
+    ///
+    /// # State side effects
+    ///
+    /// Removes `ADMIN_KEY` and any pending admin proposal, and sets
+    /// `ADMIN_RENOUNCED_KEY` so [`Self::healthcheck`] reports `noadmin`.
+    ///
+    /// # Events
+    ///
+    /// Emits the admin-renounced event.
+    ///
+    /// # Related
+    ///
+    /// Delegates to [`crate::governance::renounce_admin`].
     pub fn renounce_admin(env: Env, caller: Address) -> Result<(), SLAError> {
         governance::renounce_admin(&env, &caller)
     }
@@ -1756,6 +2068,30 @@ impl SLACalculatorContract {
     /// `calculate_sla` will be blocked until unpaused.
     /// Emits a `paused` event.
     /// Optimized for gas (#771): validates input bounds early and caches instance storage reference.
+    ///
+    /// # Authorization
+    ///
+    /// Admin only. Gated by `check_version`, so a pre-migration contract
+    /// returns [`SLAError::VersionMismatch`].
+    ///
+    /// # Pause state
+    ///
+    /// Callable while already paused (re-pausing refreshes the reason and
+    /// timestamp).
+    ///
+    /// # State side effects
+    ///
+    /// Sets `PAUSED_KEY` to `true` and writes `PAUSE_INFO_KEY` with the reason,
+    /// ledger timestamp, and caller. Rejects reasons longer than
+    /// [`MAX_REASON_LEN`] bytes with [`SLAError::InvalidInput`].
+    ///
+    /// # Events
+    ///
+    /// Emits `EVENT_PAUSED` with `(true,)`.
+    ///
+    /// # Related
+    ///
+    /// See [`Self::unpause`], [`Self::is_paused`] and `docs/AUTH_MODEL.md`.
     pub fn pause(env: Env, caller: Address, reason: String) -> Result<(), SLAError> {
         Self::check_version(&env)?;
         Self::require_admin(&env, &caller)?;
@@ -1789,6 +2125,26 @@ impl SLACalculatorContract {
     /// Unpause the contract. Clears pause metadata.
     /// Emits an `unpause` event.
     /// Optimized for gas (#771): caches instance storage reference.
+    ///
+    /// # Authorization
+    ///
+    /// Admin only. Gated by `check_version`.
+    ///
+    /// # Pause state
+    ///
+    /// Idempotent: unpausing an already-unpaused contract succeeds.
+    ///
+    /// # State side effects
+    ///
+    /// Sets `PAUSED_KEY` to `false` and removes `PAUSE_INFO_KEY`.
+    ///
+    /// # Events
+    ///
+    /// Emits `EVENT_UNPAUSED` with `(false,)`.
+    ///
+    /// # Related
+    ///
+    /// See [`Self::pause`] and [`Self::is_paused`].
     pub fn unpause(env: Env, caller: Address) -> Result<(), SLAError> {
         Self::check_version(&env)?;
         Self::require_admin(&env, &caller)?;
@@ -3912,6 +4268,18 @@ impl SLACalculatorContract {
     /// Returns the number of configured severity tiers.
     /// Off-chain consumers can inspect config state without fetching the full map.
     /// This is an O(1) read: the count is cached alongside CONFIG_KEY (#606).
+    ///
+    /// # Authorization
+    ///
+    /// Permissionless read — no auth required.
+    ///
+    /// # Pause state
+    ///
+    /// Not blocked while paused. Gated by `check_version`.
+    ///
+    /// # State side effects
+    ///
+    /// None (read-only, no events).
     pub fn get_config_count(env: Env) -> Result<u32, SLAError> {
         Self::check_version(&env)?;
         Ok(env.storage().instance().get(&CONFIG_COUNT_KEY).unwrap_or(0))
@@ -3926,6 +4294,18 @@ impl SLACalculatorContract {
     /// keeps pre-initialisation probing (per the startup-handshake docs) on
     /// the happy path; callers that need to distinguish a genuinely broken
     /// deployment use `get_migration_state` (#599).
+    ///
+    /// # Authorization
+    ///
+    /// Permissionless read — no auth required.
+    ///
+    /// # Pause state
+    ///
+    /// Not blocked while paused.
+    ///
+    /// # State side effects
+    ///
+    /// None (read-only, no events).
     pub fn get_storage_version(env: Env) -> Result<u32, SLAError> {
         Ok(env.storage().instance().get(&STORAGE_VERSION_KEY).unwrap_or(0))
     }
@@ -3940,12 +4320,47 @@ impl SLACalculatorContract {
     /// The limit takes effect **immediately** in the same call: lowering it
     /// below the current history length prunes the oldest entries right away
     /// (emitting a `pruned` event after `ret_lim`); raising it never trims.
+    ///
+    /// # Authorization
+    ///
+    /// Admin only. Out-of-range limits return [`SLAError::InvalidInput`].
+    ///
+    /// # Pause state
+    ///
+    /// Not blocked while paused.
+    ///
+    /// # State side effects
+    ///
+    /// Persists the new limit and, when lowering below the retained history
+    /// length, removes the oldest history entries and updates the history
+    /// head/tail and cached length.
+    ///
+    /// # Events
+    ///
+    /// Emits `ret_lim`, followed by `pruned` when entries were removed.
+    ///
+    /// # Related
+    ///
+    /// Delegates to [`crate::history::set_retention_limit`]; see
+    /// `docs/HISTORY_PAGINATION_POLICY.md`.
     pub fn set_retention_limit(env: Env, caller: Address, limit: u32) -> Result<(), SLAError> {
         history::set_retention_limit(&env, &caller, limit)
     }
 
     /// Returns the current configurable retention limit.
     /// Defaults to MAX_HISTORY_SIZE (1000) if never explicitly set.
+    ///
+    /// # Authorization
+    ///
+    /// Permissionless read — no auth required.
+    ///
+    /// # Pause state
+    ///
+    /// Not blocked while paused.
+    ///
+    /// # State side effects
+    ///
+    /// None (read-only, no events).
     pub fn get_retention_limit(env: Env) -> Result<u32, SLAError> {
         history::get_retention_limit(&env)
     }
@@ -3957,6 +4372,18 @@ impl SLACalculatorContract {
     /// Backend consumers should call this after any contract upgrade to confirm
     /// the storage version matches expectations. If `needs_migration` is true,
     /// the admin must call `migrate` before versioned endpoints will respond.
+    ///
+    /// # Authorization
+    ///
+    /// Permissionless read — no auth required.
+    ///
+    /// # Pause state
+    ///
+    /// Not blocked while paused.
+    ///
+    /// # State side effects
+    ///
+    /// None (read-only, no events).
     ///
     /// # Startup Handshake Protocol
     ///
@@ -4009,6 +4436,27 @@ impl SLACalculatorContract {
     /// Intentionally bypasses `check_version` so it remains callable even when
     /// the contract is in a pre-migration state — backends must be able to read
     /// this before deciding whether to call `migrate`.
+    ///
+    /// # Authorization
+    ///
+    /// Permissionless read — no auth required.
+    ///
+    /// # Pause state
+    ///
+    /// Not blocked while paused; the pause flag is reported in `is_paused`.
+    ///
+    /// # State side effects
+    ///
+    /// None (read-only, no events).
+    ///
+    /// # Errors
+    ///
+    /// [`SLAError::NotInitialized`] when the contract has never been initialised.
+    ///
+    /// # Related
+    ///
+    /// See [`Self::get_migration_state`], [`Self::healthcheck`] and
+    /// `docs/VERSION_NEGOTIATION_CONTRIBUTOR_GUIDE.md`.
     pub fn get_version_info(env: Env) -> Result<VersionInfo, SLAError> {
         let stored_version: u32 = env
             .storage()
@@ -4080,6 +4528,27 @@ impl SLACalculatorContract {
     /// `get_version_info` and `get_migration_state`) so it remains callable
     /// even when the contract is in a pre-migration or pre-init state.
     ///
+    /// # Authorization
+    ///
+    /// Permissionless read — no auth required.
+    ///
+    /// # Pause state
+    ///
+    /// Not blocked while paused; pause state is deliberately not part of
+    /// readiness (see below).
+    ///
+    /// # State side effects
+    ///
+    /// None (read-only, no events).
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// // Pseudocode — adapt to your language/runtime
+    /// let hc = contract.healthcheck();
+    /// if !hc.ready { log.warn("contract not ready: " + hc.status); }
+    /// ```
+    ///
     /// # Readiness Definition
     ///
     /// The healthcheck returns `ready: true` only when the contract is:
@@ -4130,6 +4599,18 @@ impl SLACalculatorContract {
     /// freeze state, and migration posture into a single fingerprint object.
     /// This is a read-only view that does **not** require authentication,
     /// does **not** mutate state, and does **not** emit events.
+    ///
+    /// # Authorization
+    ///
+    /// Permissionless read — no auth required.
+    ///
+    /// # Pause state
+    ///
+    /// Not blocked while paused; the pause flag is reported in `is_paused`.
+    ///
+    /// # State side effects
+    ///
+    /// None (read-only, no events).
     ///
     /// # Use Cases
     ///

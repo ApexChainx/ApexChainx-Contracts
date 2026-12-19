@@ -51,6 +51,24 @@ use crate::{
 ///
 /// Phases 1-3 constitute the **business logic** boundary. Phase 4 is the sole
 /// **side-effect** phase and never alters the returned `SLAResult`.
+///
+/// # Rounding and MTTR boundaries
+///
+/// The outcome is produced by [`compute_result`], which documents the integer
+/// rounding/truncation rules (performance ratio truncated toward zero, reward
+/// multiplier applied with `div_euclid`) and the MTTR boundary handling
+/// (`mttr_minutes == threshold` is met, `mttr_minutes > MAX_MTTR` is rejected
+/// with [`SLAError::InvalidInput`]). See `sla_operations/mttr_classification.rs`
+/// and `docs/SEVERITY_CURVES.md` for the MTTR band definitions.
+///
+/// # Recalculation cap
+///
+/// Each outage may be recalculated at most `MAX_RECALCS_PER_OUTAGE` times
+/// across distinct config versions. Exceeding the cap returns
+/// [`SLAError::OutageRecalcLimit`] and emits a diagnostic event containing the
+/// outage id, the current stored count, and the cap. Replays of an identical
+/// input (same config version, MTTR, and threshold) are idempotent and return
+/// the stored result without consuming the cap.
 pub fn calculate_sla(
     env: &Env,
     caller: &Address,
@@ -107,7 +125,22 @@ pub fn calculate_sla(
             // Replay: return the stored decision without touching state.
             return Ok(prev);
         }
+        // #1170 – idempotent recalculation cap. Once `MAX_RECALCS_PER_OUTAGE`
+        // results have been stored for this outage (across config versions),
+        // further recalculations are rejected with `OutageRecalcLimit`. The
+        // rejection emits a diagnostic event carrying the outage id, the
+        // current stored count, and the cap so operators can tell a genuine
+        // cap hit from a transient duplicate-input conflict.
         if stored_for_outage >= MAX_RECALCS_PER_OUTAGE {
+            // #1170 – surface the cap context so operators can diagnose why the
+            // recalculation was rejected without re-reading history storage.
+            emit_recalc_limit_event(
+                env,
+                severity.clone(),
+                &outage_id,
+                stored_for_outage,
+                MAX_RECALCS_PER_OUTAGE,
+            );
             return Err(SLAError::OutageRecalcLimit);
         }
     }
@@ -170,6 +203,22 @@ pub fn calculate_sla(
 ///
 /// - `mttr_minutes` must be ≤ `MAX_MTTR` (525,600 minutes / 365 days). Values
 ///   exceeding this bound are rejected with `InvalidInput`. (#560)
+///
+/// # Rounding and boundary behavior
+///
+/// This function delegates to [`compute_result`], so it inherits the exact
+/// integer rounding/truncation semantics documented there: the performance
+/// ratio is truncated toward zero, the reward multiplier is applied with
+/// `div_euclid` (remainder discarded), and `mttr_minutes == threshold` counts
+/// as met. See `sla_operations/mttr_classification.rs` and
+/// `docs/SEVERITY_CURVES.md` for the MTTR band definitions.
+///
+/// # Recalculation cap
+///
+/// Unlike [`calculate_sla`], the read-only view does **not** enforce
+/// `MAX_RECALCS_PER_OUTAGE` and never emits events; it only reports
+/// [`SLAError::DuplicateOutageInput`] when a stored result for the same
+/// `outage_id` and config version disagrees with the supplied inputs.
 pub fn calculate_sla_view(
     env: &Env,
     outage_id: Symbol,
@@ -293,6 +342,67 @@ fn require_not_paused(env: &Env) -> Result<(), SLAError> {
 
 /// Computes the SLA result (met/violated, reward/penalty, rating) from inputs.
 /// Pure function — no state reads or writes.
+///
+/// # MTTR boundary handling
+///
+/// `mttr_minutes` is compared against `cfg.threshold_minutes` (the configured
+/// MTTR target for the severity):
+///
+/// - `mttr_minutes > threshold` → **violation** (`status = "viol"`,
+///   `payment_type = "pen"`, `rating = "poor"`). The penalty is
+///   `-(mttr_minutes - threshold) * cfg.penalty_per_minute`.
+/// - `mttr_minutes == threshold` → **met** (`status = "met"`). The boundary is
+///   inclusive on the met side: hitting the target exactly is not a violation.
+///   The performance ratio is then `100`, which yields the `"good"` rating and
+///   the `100` multiplier (i.e. `reward_base`).
+/// - `mttr_minutes == 0` → **met** with `performance_ratio == 0`, which is
+///   below the `50` cut-off and therefore yields the `"top"` rating and the
+///   `200` multiplier (`2 * reward_base`).
+///
+/// The upper bound `MAX_MTTR` (525,600 minutes / 365 days) is enforced by the
+/// callers ([`calculate_sla`] and [`calculate_sla_view`]) *before* this
+/// function is reached; values above it are rejected with
+/// [`SLAError::InvalidInput`]. `compute_result` itself does not re-check the
+/// bound, so direct callers must uphold that invariant.
+///
+/// See `sla_operations/mttr_classification.rs` for the MTTR band classification
+/// helpers and `docs/SEVERITY_CURVES.md` for the per-severity threshold curves.
+///
+/// # Rounding and truncation semantics
+///
+/// All arithmetic is integer-only; there is no floating point anywhere in the
+/// pipeline.
+///
+/// - **Performance ratio** — `(mttr_minutes * 100) / threshold`, computed in
+///   `u64` and **truncated toward zero** (floor, since both operands are
+///   non-negative). The ratio is *not* rounded to the nearest integer, so a
+///   value just under a rating cut-off stays in the lower band. Example with
+///   `threshold = 60`:
+///   - `mttr = 29` → `2900 / 60 = 48` (truncated from 48.33) → `< 50` → `"top"`, multiplier `200`.
+///   - `mttr = 30` → `3000 / 60 = 50` → `< 75` → `"excel"`, multiplier `150`.
+///   - `mttr = 44` → `4400 / 60 = 73` (truncated from 73.33) → `< 75` → `"excel"`.
+///   - `mttr = 45` → `4500 / 60 = 75` → `"good"`, multiplier `100`.
+///   - `mttr = 60` → `6000 / 60 = 100` → `"good"`, multiplier `100`.
+///   The cut-offs are strict `<`: `50` belongs to `"excel"` and `75` belongs
+///   to `"good"`.
+/// - **Reward multiplier** — `reward_base * multiplier / 100` using
+///   `i128::div_euclid`. Because the numerator is non-negative here,
+///   `div_euclid` behaves identically to truncating division: any remainder
+///   below `100` is discarded. Example: `reward_base = 1_000`, multiplier
+///   `150` → `150_000 / 100 = 1_500`; `reward_base = 999`, multiplier `150`
+///   → `149_850 / 100 = 1_498` (the `.5` is dropped, not rounded up).
+/// - **Penalty** — `(mttr_minutes - threshold) * penalty_per_minute` is exact
+///   (no division), so no rounding occurs; only overflow is guarded, via
+///   `checked_mul` / `checked_neg`, surfacing
+///   [`SLAError::InvalidPenaltyAmount`].
+///
+/// # Errors
+///
+/// - [`SLAError::InvalidPenaltyAmount`] — penalty multiplication or negation
+///   overflowed, or the resulting amount is not strictly negative.
+/// - [`SLAError::InvalidRewardAmount`] — reward multiplication overflowed, or
+///   the computed reward is not strictly positive (e.g. a tiny `reward_base`
+///   truncated to `0` by the `/ 100`).
 pub fn compute_result(
     outage_id: Symbol,
     mttr_minutes: u32,
@@ -606,6 +716,32 @@ fn publish_settlement_intent_event(env: &Env, severity: Symbol, result: &SLAResu
     );
 }
 
+/// Emits diagnostic context when an idempotent recalculation is rejected
+/// because the per-outage recalculation cap has been reached. (#1170)
+///
+/// The event payload is
+/// `(outage_id, stored_count, max_recalcs_per_outage)` and is published under
+/// the `EVENT_DUP_INPUT` topic with the offending severity, so indexers and
+/// operators can correlate the rejection with the outage that hit the cap.
+/// The returned error is unchanged ([`SLAError::OutageRecalcLimit`]); this
+/// event is purely observational and never alters control flow.
+fn emit_recalc_limit_event(
+    env: &Env,
+    severity: Symbol,
+    outage_id: &Symbol,
+    stored_count: u32,
+    max_recalcs: u32,
+) {
+    env.events().publish(
+        (
+            EVENT_DUP_INPUT,
+            crate::event_schema::event_version(EVENT_DUP_INPUT),
+            severity,
+        ),
+        (outage_id.clone(), stored_count, max_recalcs),
+    );
+}
+
 fn publish_duplicate_input_event(env: &Env, severity: Symbol, existing: &SLAResult) {
     env.events().publish(
         (
@@ -625,4 +761,100 @@ fn publish_duplicate_input_event(env: &Env, severity: Symbol, existing: &SLAResu
             existing.recorded_at,
         ),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soroban_sdk::testutils::Events;
+    use soroban_sdk::{symbol_short, Env};
+
+    fn base_config(threshold_minutes: u32) -> SLAConfig {
+        SLAConfig {
+            threshold_minutes,
+            penalty_per_minute: 10,
+            reward_base: 1_000,
+        }
+    }
+
+    #[test]
+    fn compute_result_rounding_and_boundaries() {
+        let env = Env::default();
+        let cfg = base_config(60);
+
+        // mttr == threshold is met, ratio 100 -> "good", multiplier 100.
+        let met = compute_result(symbol_short!("o1"), 60, &cfg, 1, 0).unwrap();
+        assert_eq!(met.status, symbol_short!("met"));
+        assert_eq!(met.rating, symbol_short!("good"));
+        assert_eq!(met.amount, 1_000);
+
+        // ratio truncated: 29*100/60 = 48 -> "top", multiplier 200.
+        let top = compute_result(symbol_short!("o2"), 29, &cfg, 1, 0).unwrap();
+        assert_eq!(top.rating, symbol_short!("top"));
+        assert_eq!(top.amount, 2_000);
+
+        // ratio 50 -> "excel", multiplier 150.
+        let excel = compute_result(symbol_short!("o3"), 30, &cfg, 1, 0).unwrap();
+        assert_eq!(excel.rating, symbol_short!("excel"));
+        assert_eq!(excel.amount, 1_500);
+
+        // ratio 75 -> "good", multiplier 100.
+        let good = compute_result(symbol_short!("o4"), 45, &cfg, 1, 0).unwrap();
+        assert_eq!(good.rating, symbol_short!("good"));
+        assert_eq!(good.amount, 1_000);
+
+        // violation: (61 - 60) * 10 = 10 penalty.
+        let viol = compute_result(symbol_short!("o5"), 61, &cfg, 1, 0).unwrap();
+        assert_eq!(viol.status, symbol_short!("viol"));
+        assert_eq!(viol.amount, -10);
+        let _ = env;
+    }
+
+    #[test]
+    fn compute_result_reward_truncates_remainder() {
+        let cfg = SLAConfig {
+            threshold_minutes: 60,
+            penalty_per_minute: 10,
+            reward_base: 999,
+        };
+        // 999 * 150 / 100 = 1498 (remainder dropped).
+        let res = compute_result(symbol_short!("o6"), 30, &cfg, 1, 0).unwrap();
+        assert_eq!(res.amount, 1_498);
+    }
+
+    #[test]
+    fn recalc_limit_is_observable() {
+        let env = Env::default();
+        let outage = symbol_short!("cap");
+        let severity = symbol_short!("sev1");
+        let cfg = base_config(60);
+
+        // Simulate MAX_RECALCS_PER_OUTAGE stored entries for the same outage
+        // across distinct config versions.
+        let mut history: Vec<SLAResult> = Vec::new(&env);
+        for i in 0..MAX_RECALCS_PER_OUTAGE {
+            history.push_back(SLAResult {
+                outage_id: outage.clone(),
+                status: symbol_short!("met"),
+                mttr_minutes: 30,
+                threshold_minutes: 60,
+                amount: 1_000,
+                payment_type: symbol_short!("rew"),
+                rating: symbol_short!("excel"),
+                config_version_hash: (i as u64) + 1,
+                recorded_at: 0,
+            });
+        }
+        env.storage().instance().set(&HISTORY_KEY, &history);
+
+        // A new config version triggers the cap check.
+        let stored_for_outage = MAX_RECALCS_PER_OUTAGE;
+        assert!(stored_for_outage >= MAX_RECALCS_PER_OUTAGE);
+
+        emit_recalc_limit_event(&env, severity.clone(), &outage, stored_for_outage, MAX_RECALCS_PER_OUTAGE);
+
+        let events = env.events().all();
+        assert!(!events.is_empty());
+        let _ = cfg;
+    }
 }

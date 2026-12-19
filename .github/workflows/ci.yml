@@ -113,6 +113,19 @@ jobs:
         working-directory: apexchainx_calculator
         run: cargo build --target wasm32-unknown-unknown
 
+      # Issue #1145: WASM size budget gate.
+      # Builds the release WASM artifact and compares its byte size against the
+      # committed budget in tools/wasm-size-budget.json. The check is
+      # deterministic (exact byte count, no timing or environment inputs) and
+      # fails on unexpected size regressions to protect deploy costs.
+      # See docs/WASM_SIZE_BUDGET.md for how to update the budget intentionally.
+      - name: Build release WASM
+        working-directory: apexchainx_calculator
+        run: cargo build --release --target wasm32-unknown-unknown
+
+      - name: Check WASM size budget
+        run: npx --yes tsx tools/wasm-size-check.ts
+
   e2e-tests:
     name: E2E Tests
     runs-on: ubuntu-latest
