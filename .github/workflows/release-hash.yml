@@ -66,6 +66,47 @@ jobs:
           sha256sum -c manifest.sha256
           rm apexchainx_calculator.wasm
 
+      # Deterministic release artifact checksum verification.
+      # Recomputes the SHA-256 of the built WASM artifact (fixed algorithm,
+      # no network access) and compares it against the release-hash manifest
+      # (manifest.sha256). Comparison is done on normalized, sorted lines so
+      # the check is stable and reproducible; any mismatch fails the job and
+      # prints a clear diff of expected vs. actual hashes.
+      - name: Verify release artifact checksum against manifest
+        run: |
+          set -euo pipefail
+          WASM=target/wasm32-unknown-unknown/release/apexchainx_calculator.wasm
+          MANIFEST=manifest.sha256
+
+          if [ ! -f "$WASM" ]; then
+            echo "❌ WASM artifact not found: $WASM"
+            exit 1
+          fi
+          if [ ! -f "$MANIFEST" ]; then
+            echo "❌ Manifest not found: $MANIFEST"
+            exit 1
+          fi
+
+          # Recompute the SHA-256 hash of the built artifact.
+          ACTUAL_HASH=$(sha256sum "$WASM" | awk '{print $1}')
+          EXPECTED_HASH=$(awk '{print $1}' "$MANIFEST" | head -n 1)
+
+          # Normalize both sides (sorted, single-line) for a stable comparison.
+          ACTUAL_NORM=$(printf '%s  apexchainx_calculator.wasm\n' "$ACTUAL_HASH" | LC_ALL=C sort)
+          EXPECTED_NORM=$(printf '%s  apexchainx_calculator.wasm\n' "$EXPECTED_HASH" | LC_ALL=C sort)
+
+          if [ "$ACTUAL_NORM" != "$EXPECTED_NORM" ]; then
+            echo "❌ Checksum mismatch between built WASM artifact and release-hash manifest"
+            echo "--- expected (manifest.sha256) ---"
+            echo "$EXPECTED_NORM"
+            echo "--- actual (recomputed) ---"
+            echo "$ACTUAL_NORM"
+            diff <(echo "$EXPECTED_NORM") <(echo "$ACTUAL_NORM") || true
+            exit 1
+          fi
+
+          echo "✅ Checksum verified: $ACTUAL_HASH matches manifest.sha256"
+
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:

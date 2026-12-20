@@ -5,9 +5,18 @@
 # Runs cargo-audit against the RustSec Advisory Database every Monday.
 # Dependency scanning is important but doesn't need to block every PR;
 # weekly cadence catches newly published advisories in a timely manner.
+#
+# Permissions: least-privilege. The default GITHUB_TOKEN is restricted to
+# `contents: read` at the workflow level, which is all that is required —
+# every job (audit, deny, clippy) only needs to check out the repository.
+# No job requires additional scopes, so no per-job `permissions:` overrides
+# are declared. Triggers, steps, and tool versions are unchanged.
 # =============================================================================
 
 name: Security Audit
+
+permissions:
+  contents: read
 
 # CI temporarily disabled – triggers commented out below.
 # on:
