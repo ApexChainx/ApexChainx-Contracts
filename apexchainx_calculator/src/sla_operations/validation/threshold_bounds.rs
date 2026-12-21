@@ -39,13 +39,14 @@ impl ThresholdBounds {
 }
 
 /// Validates that bounds form a non-empty ascending inclusive range.
+///
+/// Delegates to the shared [`super::validate_inclusive_range`] check and maps
+/// its errors onto this module's historical error variants.
 pub const fn validate_threshold_bounds(lower: u64, upper: u64) -> Result<(), ThresholdBoundsError> {
-    if lower > upper {
-        Err(ThresholdBoundsError::NonAscending)
-    } else if lower == upper {
-        Err(ThresholdBoundsError::EmptySpan)
-    } else {
-        Ok(())
+    match super::validate_inclusive_range(lower, upper) {
+        Ok(()) => Ok(()),
+        Err(super::RangeBoundsError::Inverted) => Err(ThresholdBoundsError::NonAscending),
+        Err(super::RangeBoundsError::Empty) => Err(ThresholdBoundsError::EmptySpan),
     }
 }
 
