@@ -150,6 +150,54 @@ pub fn get_last_config_update(env: &Env) -> Result<Option<crate::ConfigUpdateInf
         .map(|(sequence, actor)| crate::ConfigUpdateInfo { sequence, actor }))
 }
 
+/// Maximum length, in bytes, of a custom severity identifier.
+///
+/// Custom severity names are stored as `Symbol`s and are limited to
+/// `MAX_CUSTOM_SEVERITY_LEN` bytes so that identifiers stay short, readable,
+/// and bounded in storage/event payloads.
+pub const MAX_CUSTOM_SEVERITY_LEN: u32 = 32;
+
+/// Reserved prefixes for custom severity identifiers.
+///
+/// Any custom severity name starting with one of these prefixes is rejected
+/// with `SLAError::ReservedSeverityName` to keep the namespace free for
+/// future protocol-defined severities and internal markers.
+pub const RESERVED_SEVERITY_PREFIXES: [&str; 2] = ["sys_", "reserved_"];
+
+/// Validates a custom severity identifier.
+///
+/// # Invariants
+/// - The identifier must not be empty (`SLAError::EmptySeverityName`).
+/// - The identifier must not exceed [`MAX_CUSTOM_SEVERITY_LEN`] bytes
+///   (`SLAError::SeverityNameTooLong`).
+/// - The identifier must not be a canonical severity (`SLAError::InvalidSeverity`).
+/// - The identifier must not start with a reserved prefix
+///   (`SLAError::ReservedSeverityName`).
+fn validate_custom_severity_name(env: &Env, severity: &Symbol) -> Result<(), SLAError> {
+    let name = severity.to_string();
+
+    if name.is_empty() {
+        return Err(SLAError::EmptySeverityName);
+    }
+
+    if name.len() > MAX_CUSTOM_SEVERITY_LEN {
+        return Err(SLAError::SeverityNameTooLong);
+    }
+
+    if crate::SLACalculatorContract::is_canonical_severity(severity) {
+        return Err(SLAError::InvalidSeverity);
+    }
+
+    for prefix in RESERVED_SEVERITY_PREFIXES.iter() {
+        if name.starts_with(prefix) {
+            return Err(SLAError::ReservedSeverityName);
+        }
+    }
+
+    let _ = env;
+    Ok(())
+}
+
 /// Registers or updates a custom (non-canonical) severity level.
 ///
 /// # Overwrite & Lifecycle Behavior
@@ -162,6 +210,14 @@ pub fn get_last_config_update(env: &Env) -> Result<Option<crate::ConfigUpdateInf
 /// - The payload shape is identical in both cases `(threshold_minutes,
 ///   penalty_per_minute, reward_base)` so consumers that only care about
 ///   values can parse either event.
+///
+/// # Errors
+/// - `SLAError::EmptySeverityName` if `severity` is empty.
+/// - `SLAError::SeverityNameTooLong` if `severity` exceeds
+///   [`MAX_CUSTOM_SEVERITY_LEN`] bytes.
+/// - `SLAError::InvalidSeverity` if `severity` is a canonical severity.
+/// - `SLAError::ReservedSeverityName` if `severity` starts with a reserved
+///   prefix (see [`RESERVED_SEVERITY_PREFIXES`]).
 pub fn set_custom_severity(
     env: &Env,
     severity: Symbol,
@@ -172,9 +228,7 @@ pub fn set_custom_severity(
     crate::SLACalculatorContract::check_version(env)?;
     require_not_frozen(env)?;
 
-    if crate::SLACalculatorContract::is_canonical_severity(&severity) {
-        return Err(SLAError::InvalidSeverity);
-    }
+    validate_custom_severity_name(env, &severity)?;
 
     crate::SLACalculatorContract::validate_general_bounds(
         threshold_minutes,
@@ -215,9 +269,20 @@ pub fn set_custom_severity(
 }
 
 /// Removes a previously registered custom severity level.
+///
+/// # Errors
+/// - `SLAError::EmptySeverityName` if `severity` is empty.
+/// - `SLAError::SeverityNameTooLong` if `severity` exceeds
+///   [`MAX_CUSTOM_SEVERITY_LEN`] bytes.
+/// - `SLAError::InvalidSeverity` if `severity` is a canonical severity.
+/// - `SLAError::ReservedSeverityName` if `severity` starts with a reserved
+///   prefix (see [`RESERVED_SEVERITY_PREFIXES`]).
+/// - `SLAError::SeverityNotInSet` if no custom severity with that name exists.
 pub fn remove_custom_severity(env: &Env, severity: Symbol) -> Result<(), SLAError> {
     crate::SLACalculatorContract::check_version(env)?;
     require_not_frozen(env)?;
+
+    validate_custom_severity_name(env, &severity)?;
 
     let mut custom: Map<Symbol, SLAConfig> = env
         .storage()

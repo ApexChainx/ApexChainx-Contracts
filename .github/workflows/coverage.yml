@@ -4,6 +4,25 @@
 # Issue #78: Generate line coverage via cargo-llvm-cov, upload to Codecov,
 # and fail the job if line coverage drops by more than 1 percentage point
 # compared to the baseline stored in codecov.io.
+#
+# Issue #1154: Minimum line-coverage gates for critical modules.
+# After the lcov report is generated, the "Enforce critical module coverage
+# thresholds" step parses lcov.info and fails the job if any of the critical
+# modules falls below its required line-coverage percentage:
+#
+#   | Module        | lcov source suffix | Minimum line coverage |
+#   |---------------|--------------------|-----------------------|
+#   | calculation   | calculation.rs     | 80%                   |
+#   | governance    | governance.rs      | 80%                   |
+#   | history       | history.rs         | 80%                   |
+#
+# Rationale: these three modules hold the core business logic (fee/interest
+# math, governance voting, and history/audit records). Regressions there are
+# high-impact, so they are gated independently of the repo-wide Codecov
+# threshold. The gate is implemented with a small inline Python script that
+# uses only the standard library (no network installs, no extra actions), so
+# the result is deterministic and reproducible across runs. Thresholds are
+# defined in one place (the step's env block) for easy auditing.
 # =============================================================================
 
 name: Coverage
@@ -64,6 +83,95 @@ jobs:
             --all-features \
             --lcov \
             --output-path ../lcov.info
+
+      # Issue #1154: Enforce minimum line coverage for critical modules.
+      # Parses the lcov.info written by the previous step and fails the job if
+      # any critical module (calculation.rs, governance.rs, history.rs) is
+      # below its required line-coverage percentage. Uses only the Python
+      # standard library so the check is deterministic and needs no installs.
+      # Thresholds (percent, line coverage) are configured in the env block.
+      - name: Enforce critical module coverage thresholds
+        env:
+          CRITICAL_MODULES: "calculation.rs:80,governance.rs:80,history.rs:80"
+          LCOV_PATH: lcov.info
+        run: |
+          python3 - <<'PY'
+          import os
+          import sys
+
+          lcov_path = os.environ.get("LCOV_PATH", "lcov.info")
+          spec = os.environ.get("CRITICAL_MODULES", "")
+          thresholds = []
+          for entry in spec.split(","):
+              entry = entry.strip()
+              if not entry:
+                  continue
+              suffix, _, minimum = entry.partition(":")
+              thresholds.append((suffix.strip(), float(minimum)))
+
+          if not thresholds:
+              print("No critical module thresholds configured; skipping gate.")
+              sys.exit(0)
+
+          if not os.path.isfile(lcov_path):
+              print(f"ERROR: lcov report not found at {lcov_path!r}")
+              sys.exit(1)
+
+          # Aggregate line coverage per source file from lcov records.
+          # LF = lines found, LH = lines hit.
+          stats = {}
+          current = None
+          with open(lcov_path, encoding="utf-8") as fh:
+              for raw in fh:
+                  line = raw.strip()
+                  if line.startswith("SF:"):
+                      current = line[3:]
+                      stats.setdefault(current, [0, 0])
+                  elif line.startswith("LF:") and current is not None:
+                      stats[current][0] += int(line[3:])
+                  elif line.startswith("LH:") and current is not None:
+                      stats[current][1] += int(line[3:])
+                  elif line == "end_of_record":
+                      current = None
+
+          failures = []
+          for suffix, minimum in thresholds:
+              matched = [
+                  (path, lf, lh)
+                  for path, (lf, lh) in stats.items()
+                  if path.replace("\\", "/").endswith(suffix)
+              ]
+              if not matched:
+                  failures.append(
+                      f"{suffix}: no coverage data found (required {minimum:.1f}%)"
+                  )
+                  continue
+              total_lf = sum(lf for _, lf, _ in matched)
+              total_lh = sum(lh for _, _, lh in matched)
+              if total_lf == 0:
+                  failures.append(
+                      f"{suffix}: 0 coverable lines found (required {minimum:.1f}%)"
+                  )
+                  continue
+              actual = 100.0 * total_lh / total_lf
+              status = "OK" if actual >= minimum else "FAIL"
+              print(
+                  f"[{status}] {suffix}: {actual:.2f}% "
+                  f"({total_lh}/{total_lf} lines) — required {minimum:.1f}%"
+              )
+              if actual < minimum:
+                  failures.append(
+                      f"{suffix}: {actual:.2f}% < required {minimum:.1f}%"
+                  )
+
+          if failures:
+              print("\nCritical module coverage gate failed:")
+              for failure in failures:
+                  print(f"  - {failure}")
+              sys.exit(1)
+
+          print("\nAll critical module coverage thresholds met.")
+          PY
 
       # Print a human-readable summary to the job log for quick inspection.
       - name: Print coverage summary

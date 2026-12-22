@@ -12,6 +12,7 @@
 - [Where the spec lives](#where-the-spec-lives)
 - [Which statement is authoritative](#which-statement-is-authoritative)
 - [Running the suite](#running-the-suite)
+- [Local fuzz target commands](#local-fuzz-target-commands)
 - [Adding or changing a target](#adding-or-changing-a-target)
 
 ## Overview
@@ -204,6 +205,55 @@ just fuzz-run compute_result 60   # one coverage-guided campaign, 60s
 `fuzz/`, `spec.rs` or `fuzz_spec.rs`: it catches a target that no longer
 compiles without waiting for the nightly job.
 
+## Local fuzz target commands
+
+Each target under `apexchainx_calculator/fuzz/fuzz_targets/` can be run locally
+with `cargo-fuzz`. Run the commands from `apexchainx_calculator/` so the fuzz
+crate's own `Cargo.toml` is picked up. All invocations below are deterministic
+in the sense that they use the checked-in seed corpus, a fixed `-max_len`, and
+an explicit `-runs` budget rather than an open-ended wall-clock campaign; the
+same command against the same corpus performs the same number of executions.
+
+```sh
+cd apexchainx_calculator
+cargo +nightly fuzz run <target> corpus/<target> -- -max_len=<N> -runs=<R>
+```
+
+- **Seed corpus.** `fuzz/corpus/<target>/` holds the checked-in seeds. The
+  first argument after the target name is the corpus directory; libFuzzer reads
+  it, and any new inputs it discovers are written back there. Commit new seeds
+  only when they are small and reproducible — they are part of the deterministic
+  baseline.
+- **Artifacts.** Crashes and timeouts land in `fuzz/artifacts/<target>/`. A
+  non-empty artifacts directory is a failure; reproduce it with
+  `cargo +nightly fuzz run <target> fuzz/artifacts/<target>/<file>`.
+- **Runtime guidance.** The `-runs` budgets below are sized so a full pass
+  finishes in seconds on a laptop. They are guidance, not a CI contract — the
+  nightly workflow in `.github/workflows/fuzz.yml` sets its own budget and is
+  not affected by these commands.
+
+| Target | What it drives | Example invocation | Expected runtime |
+|---|---|---|---|
+| `calculator` | End-to-end calculator entry points (`calculate_sla`, `calculate_sla_view`, `replay_calculate_sla`) | `cargo +nightly fuzz run calculator corpus/calculator -- -max_len=256 -runs=20000` | ~5–15 s |
+| `compute_result` | Pure `compute_result` against `spec::expected_compute_result` | `cargo +nightly fuzz run compute_result corpus/compute_result -- -max_len=128 -runs=50000` | ~5–10 s |
+| `validate_config` | Pure `validate_config` against `spec::expected_validate_config` | `cargo +nightly fuzz run validate_config corpus/validate_config -- -max_len=128 -runs=50000` | ~5–10 s |
+| `config_mutation_sequences` | Stateful config mutation sequences | `cargo +nightly fuzz run config_mutation_sequences corpus/config_mutation_sequences -- -max_len=512 -runs=5000` | ~15–30 s |
+| `governance` | Governance entry points and role checks | `cargo +nightly fuzz run governance corpus/governance -- -max_len=256 -runs=10000` | ~10–20 s |
+| `governance_sequences` | Stateful admin/operator handoff sequences | `cargo +nightly fuzz run governance_sequences corpus/governance_sequences -- -max_len=512 -runs=5000` | ~15–30 s |
+| `history_state_machine` | Stateful history/retention state machine | `cargo +nightly fuzz run history_state_machine corpus/history_state_machine -- -max_len=512 -runs=5000` | ~15–30 s |
+
+Notes:
+
+- The stateful targets (`config_mutation_sequences`, `governance_sequences`,
+  `history_state_machine`) decode longer byte strings into operation sequences,
+  so their `-max_len` is larger and their `-runs` budget smaller; expect them to
+  dominate local runtime.
+- If a target has no checked-in corpus directory yet, create it
+  (`mkdir -p fuzz/corpus/<target>`) — libFuzzer starts from an empty corpus and
+  still runs deterministically for a fixed `-runs` budget.
+- To reproduce a single input without fuzzing, pass the file directly:
+  `cargo +nightly fuzz run <target> fuzz/artifacts/<target>/<file>`.
+
 ## Adding or changing a target
 
 1. Write the invariant as an assertion body in `fuzz_spec.rs`, with a doc
@@ -214,8 +264,9 @@ compiles without waiting for the nightly job.
 3. Keep the target itself to input decoding plus a call.
 4. Give the target a header covering: what it asserts, what it does not, and a
    pointer back here for the authority policy.
-5. Add the target to the matrix in `.github/workflows/fuzz.yml` and to
-   `fuzz/Cargo.toml`.
+5. Add the target to the matrix in `.github/workflows/fuzz.yml`, to
+   `fuzz/Cargo.toml`, and to the table in
+   [Local fuzz target commands](#local-fuzz-target-commands).
 6. Verify the assertion actually bites — break the implementation on purpose,
    confirm the unit tests fail, then revert. An assertion that cannot fail is
    worse than none, because it reads as coverage.

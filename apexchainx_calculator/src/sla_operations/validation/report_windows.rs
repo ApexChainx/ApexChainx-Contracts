@@ -29,12 +29,10 @@ pub enum WindowError {
 
 /// Validate `[start, end]` and return its length in seconds.
 pub fn validate_window(start: u64, end: u64) -> Result<u64, WindowError> {
-    if end < start {
-        return Err(WindowError::InvertedRange);
-    }
-    if end == start {
-        return Err(WindowError::EmptyRange);
-    }
+    super::validate_inclusive_range(start, end).map_err(|error| match error {
+        super::RangeBoundsError::Inverted => WindowError::InvertedRange,
+        super::RangeBoundsError::Empty => WindowError::EmptyRange,
+    })?;
     let duration = end - start;
     if duration > MAX_WINDOW_SECONDS {
         return Err(WindowError::TooLong);
