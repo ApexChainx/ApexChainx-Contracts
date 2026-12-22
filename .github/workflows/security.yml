@@ -1,27 +1,31 @@
 # =============================================================================
-# ApexChainx Contracts — Security Audit (weekly schedule only)
+# ApexChainx Contracts — Security Audit (weekly schedule + manual dispatch)
 # =============================================================================
 #
-# Runs cargo-audit against the RustSec Advisory Database every Monday.
+# Runs cargo-audit against the RustSec Advisory Database every Monday at
+# 08:00 UTC, and can also be triggered manually via workflow_dispatch.
 # Dependency scanning is important but doesn't need to block every PR;
 # weekly cadence catches newly published advisories in a timely manner.
 #
-# Permissions: least-privilege. The default GITHUB_TOKEN is restricted to
-# `contents: read` at the workflow level, which is all that is required —
-# every job (audit, deny, clippy) only needs to check out the repository.
-# No job requires additional scopes, so no per-job `permissions:` overrides
-# are declared. Triggers, steps, and tool versions are unchanged.
+# What the audit checks:
+#   - `cargo audit` (audit job) scans the workspace `Cargo.lock` at the repo
+#     root against the RustSec Advisory Database for known vulnerabilities.
+#   - `cargo deny check` (deny job) enforces the full advisories/licenses/
+#     bans/sources policy from `deny.toml`, including its `[advisories]`
+#     section (which can ignore or deny specific advisory IDs). The two checks
+#     are complementary: `cargo audit` is the raw RustSec signal, while
+#     `deny.toml` `[advisories]` encodes the project's accepted/ignored set.
+#
+# Reproduce locally (from the repository root):
+#   cargo install cargo-audit --locked && cargo audit
 # =============================================================================
 
 name: Security Audit
 
-permissions:
-  contents: read
-
-# CI temporarily disabled – triggers commented out below.
-# on:
-#   schedule:
-#     - cron: '0 8 * * 1'  # Every Monday 08:00 UTC
+on:
+  schedule:
+    - cron: '0 8 * * 1'  # Every Monday 08:00 UTC
+  workflow_dispatch:
 
 jobs:
   audit:
