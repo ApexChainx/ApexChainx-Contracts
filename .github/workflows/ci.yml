@@ -132,6 +132,54 @@ jobs:
         working-directory: apexchainx_calculator
         run: cargo build --target wasm32-unknown-unknown
 
+      # Issue #1163: Storage key collision-test guard.
+      # Every `pub const *_KEY: Symbol` storage key constant defined in the
+      # crate must be referenced by the collision test file, otherwise a new
+      # key can be added without a collision check. Pure grep/sort, no network.
+      - name: Storage key collision-test guard (#1163)
+        run: |
+          set -euo pipefail
+          test_file="apexchainx_calculator/src/storage_key_invariant_tests.rs"
+          if [ ! -f "$test_file" ]; then
+            echo "::error::Missing storage key collision test file: $test_file"
+            exit 1
+          fi
+          keys=$(grep -rhoE 'pub[[:space:]]+const[[:space:]]+[A-Z0-9_]+_KEY[[:space:]]*:[[:space:]]*Symbol' \
+            apexchainx_calculator/src --include='*.rs' \
+            | sed -E 's/.*const[[:space:]]+([A-Z0-9_]+_KEY).*/\1/' \
+            | sort -u)
+          if [ -z "$keys" ]; then
+            echo "No storage key constants found; nothing to check."
+            exit 0
+          fi
+          missing=""
+          while IFS= read -r key; do
+            [ -z "$key" ] && continue
+            if ! grep -qF "$key" "$test_file"; then
+              missing="${missing}${key}"$'\n'
+            fi
+          done <<< "$keys"
+          if [ -n "$missing" ]; then
+            echo "::error::Storage key constants not covered by $test_file:"
+            printf '%s' "$missing" | sort -u
+            exit 1
+          fi
+          echo "All storage key constants are referenced by $test_file."
+
+      # Issue #1164: Docs link checker.
+      # Verifies internal links in contract docs (CONTRIBUTING.md and docs/*.md)
+      # resolve. Files are processed in sorted order for deterministic output.
+      - name: Docs link checker (#1164)
+        run: |
+          set -euo pipefail
+          files=$(find . -maxdepth 1 -name 'CONTRIBUTING.md' -print; \
+                  find docs -maxdepth 1 -name '*.md' -print 2>/dev/null | sort)
+          if [ -z "$files" ]; then
+            echo "No contract docs found; nothing to check."
+            exit 0
+          fi
+          npx --yes tsx tools/link-check.ts $files
+
   e2e-tests:
     name: E2E Tests
     runs-on: ubuntu-latest
