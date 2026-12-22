@@ -3,6 +3,106 @@
 //! Each function tests whether a given `SLAError` matches a specific variant.
 //! Backend consumers use these for error-type dispatch without matching on
 //! the raw enum discriminant.
+//!
+//! # Related documentation
+//!
+//! - [`SLAError`] definition and discriminants: `src/lib.rs`
+//! - Error domain conventions: `docs/ERROR_DOMAIN_CONVENTION.md`
+//! - Failure taxonomy: `docs/FAILURE_TAXONOMY.md`
+//! - Error validation and security CI: `docs/ERRORS_VALIDATION_AND_SECURITY_CI.md`
+//!
+//! # Error catalog (machine-readable mapping)
+//!
+//! The table below is the canonical mapping between the numeric `SLAError`
+//! discriminant (as returned on-chain / in `u32` form), the Rust variant name,
+//! the domain it belongs to, and the matcher helper exported by this module.
+//! Numeric codes are stable: they are asserted by
+//! `tests::test_error_codes_are_stable` and must not be renumbered.
+//!
+//! | Code | Rust variant | Domain | Matcher helper |
+//! |-----:|--------------|--------|----------------|
+//! | 1 | `AlreadyInitialized` | lifecycle | [`is_already_initialized`] |
+//! | 2 | `NotInitialized` | lifecycle | [`is_not_initialized`] |
+//! | 3 | `Unauthorized` | auth | [`is_unauthorized`] |
+//! | 4 | `ConfigNotFound` | config | [`is_config_not_found`] |
+//! | 5 | `VersionMismatch` | config | [`is_version_mismatch`] |
+//! | 6 | `ContractPaused` | lifecycle | [`is_contract_paused`] |
+//! | 7 | `NoPendingTransfer` | lifecycle | [`is_no_pending_transfer`] |
+//! | 8 | `InvalidThreshold` | validation | [`is_invalid_threshold`] |
+//! | 9 | `InvalidPenalty` | validation | [`is_invalid_penalty`] |
+//! | 10 | `InvalidReward` | validation | [`is_invalid_reward`] |
+//! | 11 | `InvalidSeverity` | validation | [`is_invalid_severity`] |
+//! | 12 | `RetentionLimitOutOfRange` | validation | [`is_retention_limit_out_of_range`] |
+//! | 13 | `DuplicateOutageInput` | validation | [`is_duplicate_outage_input`] |
+//! | 14 | `InvalidPenaltyAmount` | validation | [`is_invalid_penalty_amount`] |
+//! | 15 | `InvalidRewardAmount` | validation | [`is_invalid_reward_amount`] |
+//! | 16 | `ConfigFrozen` | config | [`is_config_frozen`] |
+//! | 17 | `InvalidInput` | validation | [`is_invalid_input`] |
+//! | 18 | `SeverityNotInSet` | validation | [`is_severity_not_in_set`] |
+//! | 19 | `OutageRecalcLimit` | limits | [`is_outage_recalc_limit`] |
+//! | 20 | `ProposalExpired` | governance | [`is_proposal_expired`] |
+//! | 21 | `AdminRenounced` | governance | [`is_admin_renounced`] |
+//! | 22 | `ExposureOverflow` | limits | [`is_exposure_overflow`] |
+//!
+//! The same mapping as JSON, suitable for embedding in backend error catalogs:
+//!
+//! ```json
+//! {
+//!   "1":  { "variant": "AlreadyInitialized",       "domain": "lifecycle",  "matcher": "is_already_initialized" },
+//!   "2":  { "variant": "NotInitialized",           "domain": "lifecycle",  "matcher": "is_not_initialized" },
+//!   "3":  { "variant": "Unauthorized",             "domain": "auth",       "matcher": "is_unauthorized" },
+//!   "4":  { "variant": "ConfigNotFound",           "domain": "config",     "matcher": "is_config_not_found" },
+//!   "5":  { "variant": "VersionMismatch",          "domain": "config",     "matcher": "is_version_mismatch" },
+//!   "6":  { "variant": "ContractPaused",           "domain": "lifecycle",  "matcher": "is_contract_paused" },
+//!   "7":  { "variant": "NoPendingTransfer",        "domain": "lifecycle",  "matcher": "is_no_pending_transfer" },
+//!   "8":  { "variant": "InvalidThreshold",         "domain": "validation", "matcher": "is_invalid_threshold" },
+//!   "9":  { "variant": "InvalidPenalty",           "domain": "validation", "matcher": "is_invalid_penalty" },
+//!   "10": { "variant": "InvalidReward",            "domain": "validation", "matcher": "is_invalid_reward" },
+//!   "11": { "variant": "InvalidSeverity",          "domain": "validation", "matcher": "is_invalid_severity" },
+//!   "12": { "variant": "RetentionLimitOutOfRange", "domain": "validation", "matcher": "is_retention_limit_out_of_range" },
+//!   "13": { "variant": "DuplicateOutageInput",     "domain": "validation", "matcher": "is_duplicate_outage_input" },
+//!   "14": { "variant": "InvalidPenaltyAmount",     "domain": "validation", "matcher": "is_invalid_penalty_amount" },
+//!   "15": { "variant": "InvalidRewardAmount",      "domain": "validation", "matcher": "is_invalid_reward_amount" },
+//!   "16": { "variant": "ConfigFrozen",             "domain": "config",     "matcher": "is_config_frozen" },
+//!   "17": { "variant": "InvalidInput",             "domain": "validation", "matcher": "is_invalid_input" },
+//!   "18": { "variant": "SeverityNotInSet",         "domain": "validation", "matcher": "is_severity_not_in_set" },
+//!   "19": { "variant": "OutageRecalcLimit",        "domain": "limits",     "matcher": "is_outage_recalc_limit" },
+//!   "20": { "variant": "ProposalExpired",          "domain": "governance", "matcher": "is_proposal_expired" },
+//!   "21": { "variant": "AdminRenounced",           "domain": "governance", "matcher": "is_admin_renounced" },
+//!   "22": { "variant": "ExposureOverflow",         "domain": "limits",     "matcher": "is_exposure_overflow" }
+//! }
+//! ```
+//!
+//! # Backend usage example
+//!
+//! Dispatch on the helpers instead of matching the raw discriminant:
+//!
+//! ```ignore
+//! use apexchainx_calculator::error_responses::*;
+//! use apexchainx_calculator::SLAError;
+//!
+//! fn classify(err: &SLAError) -> &'static str {
+//!     if is_unauthorized(err) {
+//!         "auth"
+//!     } else if is_config_frozen(err) || is_config_not_found(err) {
+//!         "config"
+//!     } else if is_invalid_threshold(err) || is_invalid_input(err) {
+//!         "validation"
+//!     } else if is_exposure_overflow(err) || is_outage_recalc_limit(err) {
+//!         "limits"
+//!     } else if is_proposal_expired(err) || is_admin_renounced(err) {
+//!         "governance"
+//!     } else {
+//!         "lifecycle"
+//!     }
+//! }
+//! ```
+//!
+//! Run the catalog and matcher tests with:
+//!
+//! ```sh
+//! cargo test --lib error_responses
+//! ```
 
 use crate::SLAError;
 
@@ -91,7 +191,7 @@ pub fn is_invalid_input(err: &SLAError) -> bool {
     matches!(err, SLAError::InvalidInput)
 }
 
-/// Returns `true` if the error is `OutageRecalcLimit`.
+/// Returns `true` if the error is `SeverityNotInSet`.
 pub fn is_severity_not_in_set(err: &SLAError) -> bool {
     matches!(err, SLAError::SeverityNotInSet)
 }

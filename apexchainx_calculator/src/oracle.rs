@@ -4,6 +4,86 @@
 //! checked arithmetic with overflow/underflow guards, role-based access control,
 //! and integration interfaces for SLA calculations and downstream consumers.
 //!
+//! # Trust assumptions
+//!
+//! The Oracle is a **permissioned** feed. Its correctness rests on the following
+//! assumptions, all of which are enforced by the contract itself:
+//!
+//! - **Admin.** The address passed to [`OracleContract::initialize`] becomes the
+//!   sole admin. `initialize` can only be called once (a second call returns
+//!   [`OracleError::AlreadyInitialized`]) and requires the admin's auth. The
+//!   admin is the only caller allowed to `pause`, `unpause`, `add_reporter`,
+//!   `remove_reporter`, and `set_config`; any other caller receives
+//!   [`OracleError::Unauthorized`].
+//! - **Reporters.** Only addresses registered via `add_reporter` may call
+//!   `submit_report`. Each submission requires the reporter's auth and is
+//!   rejected with [`OracleError::ReporterNotAuthorized`] otherwise. Removing a
+//!   reporter takes effect **immediately**: the very next `submit_report` from
+//!   that address fails.
+//! - **Submission validation.** Every report is checked against the configured
+//!   `[min_allowed_value, max_allowed_value]` bounds
+//!   ([`OracleError::ValueOutOfBounds`]) and against the previously stored
+//!   report for the same metric symbol, whose timestamp must not decrease
+//!   ([`OracleError::TimestampRegression`]). Values are `u128`; all arithmetic
+//!   goes through the `safe_*` helpers so overflow, underflow, and division by
+//!   zero surface as explicit errors rather than panics.
+//! - **Consensus.** `aggregate_reports` is a pure function over a caller-supplied
+//!   vector of reports. It does not verify reporter membership or quorum; it
+//!   computes min/max/mean and a midpoint consensus value. Callers that need a
+//!   quorum must enforce `config.min_quorum` themselves.
+//!
+//! # Freshness expectations
+//!
+//! - Timestamps are supplied by the reporter and must be **non-decreasing** per
+//!   metric symbol; equal timestamps are accepted.
+//! - `OracleConfig::max_staleness_seconds` is stored and validated as part of
+//!   the configuration, but the contract does **not** currently mark reports as
+//!   [`ReportStatus::Stale`] or reject stale submissions. Consumers should
+//!   compare `MetricReport::timestamp` against the current ledger time using
+//!   `max_staleness_seconds` before trusting a value.
+//! - Each accepted submission increments a global round counter and stamps the
+//!   report with the new `round_id`. The latest report per metric symbol
+//!   overwrites the previous one.
+//!
+//! # Failure handling
+//!
+//! All failures are returned as [`OracleError`] values (see
+//! `docs/FAILURE_TAXONOMY.md` and `docs/ERROR_DOMAIN_CONVENTION.md` for the
+//! project-wide conventions):
+//!
+//! - [`OracleError::NotInitialized`] — called before `initialize`, or the
+//!   configuration entry is missing.
+//! - [`OracleError::Unauthorized`] — non-admin called an admin-only function.
+//! - [`OracleError::ReporterNotAuthorized`] — caller is not an active reporter.
+//! - [`OracleError::ContractPaused`] — `submit_report` while paused.
+//! - [`OracleError::MathOverflow`] / [`OracleError::MathUnderflow`] /
+//!   [`OracleError::DivisionByZero`] — checked arithmetic failures.
+//! - [`OracleError::ValueOutOfBounds`] / [`OracleError::TimestampRegression`] —
+//!   submission validation failures.
+//! - [`OracleError::NoDataAvailable`] — `get_latest_metric` for an unknown
+//!   symbol, or `aggregate_reports` with an empty vector.
+//!
+//! `pause` blocks only `submit_report`; reads (`get_latest_metric`,
+//! `is_reporter`, `is_paused`) and admin functions remain available so the
+//! admin can `unpause` and resume normal operation.
+//!
+//! # Example
+//!
+//! ```ignore
+//! let client = OracleContractClient::new(&env, &contract_id);
+//! client.initialize(&admin, &config);
+//! client.add_reporter(&admin, &reporter);
+//! let report = client.submit_report(&reporter, &symbol_short!("MTTR"), &250, &1_000);
+//! let latest = client.get_latest_metric(&symbol_short!("MTTR"));
+//! assert_eq!(latest.value, 250);
+//! ```
+//!
+//! # Related documentation
+//!
+//! - `docs/ORACLE.md` — oracle architecture, roles, and operational runbook.
+//! - `docs/FAILURE_TAXONOMY.md` — classification of oracle failure modes.
+//! - `docs/ERROR_DOMAIN_CONVENTION.md` — error code ranges and conventions.
+//!
 //! # Issues Addressed:
 //! - #846: Check Oracle for integer overflow/underflow risks (checked arithmetic, bounded math)
 //! - #844: Audit Oracle access control modifiers (role-based modifiers: Admin, Reporter, Paused)
@@ -177,6 +257,18 @@ impl OracleContract {
     // -----------------------------------------------------------------------
 
     /// Initialize the Oracle contract with an admin and baseline configuration.
+    ///
+    /// Can be called exactly once; subsequent calls return
+    /// [`OracleError::AlreadyInitialized`]. The `admin` address must authorize
+    /// the call and becomes the only account permitted to manage roles,
+    /// configuration, and pausing.
+    ///
+    /// # Errors
+    /// - [`OracleError::AlreadyInitialized`] if the contract is already set up.
+    /// - [`OracleError::InvalidConfiguration`] if
+    ///   `min_allowed_value > max_allowed_value` or `min_quorum == 0`.
+    ///
+    /// See `docs/ORACLE.md` for deployment guidance.
     pub fn initialize(env: Env, admin: Address, config: OracleConfig) -> Result<(), OracleError> {
         if env.storage().instance().has(&ORACLE_ADMIN_KEY) {
             return Err(OracleError::AlreadyInitialized);
@@ -200,6 +292,13 @@ impl OracleContract {
     }
 
     /// Pause the Oracle in emergency situations (Admin only).
+    ///
+    /// While paused, `submit_report` fails with [`OracleError::ContractPaused`].
+    /// Reads and admin functions remain available so the admin can `unpause`.
+    ///
+    /// # Errors
+    /// - [`OracleError::NotInitialized`] if the contract is not initialized.
+    /// - [`OracleError::Unauthorized`] if `caller` is not the admin.
     pub fn pause(env: Env, caller: Address) -> Result<(), OracleError> {
         Self::require_admin(&env, &caller)?;
         env.storage().instance().set(&ORACLE_PAUSED_KEY, &true);
@@ -207,6 +306,14 @@ impl OracleContract {
     }
 
     /// Resume the Oracle (Admin only).
+    ///
+    /// Clears the pause flag so reporters can submit again. See
+    /// `docs/FAILURE_TAXONOMY.md` for the incident-handling flow around
+    /// pause/unpause.
+    ///
+    /// # Errors
+    /// - [`OracleError::NotInitialized`] if the contract is not initialized.
+    /// - [`OracleError::Unauthorized`] if `caller` is not the admin.
     pub fn unpause(env: Env, caller: Address) -> Result<(), OracleError> {
         Self::require_admin(&env, &caller)?;
         env.storage().instance().set(&ORACLE_PAUSED_KEY, &false);
@@ -214,6 +321,13 @@ impl OracleContract {
     }
 
     /// Add an authorized reporter (Admin only).
+    ///
+    /// The reporter becomes eligible to call `submit_report` immediately.
+    /// Adding an already-registered reporter is idempotent.
+    ///
+    /// # Errors
+    /// - [`OracleError::NotInitialized`] if the contract is not initialized.
+    /// - [`OracleError::Unauthorized`] if `caller` is not the admin.
     pub fn add_reporter(env: Env, caller: Address, reporter: Address) -> Result<(), OracleError> {
         Self::require_admin(&env, &caller)?;
         let mut reporters: Map<Address, bool> = env
@@ -227,6 +341,14 @@ impl OracleContract {
     }
 
     /// Remove an authorized reporter (Admin only).
+    ///
+    /// Revocation is immediate: any subsequent `submit_report` from `reporter`
+    /// fails with [`OracleError::ReporterNotAuthorized`]. Reports already
+    /// stored remain readable.
+    ///
+    /// # Errors
+    /// - [`OracleError::NotInitialized`] if the contract is not initialized.
+    /// - [`OracleError::Unauthorized`] if `caller` is not the admin.
     pub fn remove_reporter(env: Env, caller: Address, reporter: Address) -> Result<(), OracleError> {
         Self::require_admin(&env, &caller)?;
         let mut reporters: Map<Address, bool> = env
@@ -240,6 +362,15 @@ impl OracleContract {
     }
 
     /// Update Oracle configuration (Admin only).
+    ///
+    /// The new configuration applies to all subsequent submissions; existing
+    /// stored reports are not re-validated.
+    ///
+    /// # Errors
+    /// - [`OracleError::NotInitialized`] if the contract is not initialized.
+    /// - [`OracleError::Unauthorized`] if `caller` is not the admin.
+    /// - [`OracleError::InvalidConfiguration`] if
+    ///   `min_allowed_value > max_allowed_value` or `min_quorum == 0`.
     pub fn set_config(env: Env, caller: Address, config: OracleConfig) -> Result<(), OracleError> {
         Self::require_admin(&env, &caller)?;
         if config.min_allowed_value > config.max_allowed_value || config.min_quorum == 0 {
@@ -254,21 +385,31 @@ impl OracleContract {
     // -----------------------------------------------------------------------
 
     /// Safe addition with explicit overflow error.
+    ///
+    /// Returns [`OracleError::MathOverflow`] instead of panicking when the sum
+    /// exceeds `u128::MAX`.
     pub fn safe_add(a: u128, b: u128) -> Result<u128, OracleError> {
         a.checked_add(b).ok_or(OracleError::MathOverflow)
     }
 
     /// Safe subtraction with explicit underflow error.
+    ///
+    /// Returns [`OracleError::MathUnderflow`] when `b > a`.
     pub fn safe_sub(a: u128, b: u128) -> Result<u128, OracleError> {
         a.checked_sub(b).ok_or(OracleError::MathUnderflow)
     }
 
     /// Safe multiplication with explicit overflow error.
+    ///
+    /// Returns [`OracleError::MathOverflow`] when the product exceeds
+    /// `u128::MAX`.
     pub fn safe_mul(a: u128, b: u128) -> Result<u128, OracleError> {
         a.checked_mul(b).ok_or(OracleError::MathOverflow)
     }
 
     /// Safe division with zero check.
+    ///
+    /// Returns [`OracleError::DivisionByZero`] when `b == 0`.
     pub fn safe_div(a: u128, b: u128) -> Result<u128, OracleError> {
         if b == 0 {
             return Err(OracleError::DivisionByZero);
@@ -277,6 +418,13 @@ impl OracleContract {
     }
 
     /// Safe weighted average calculation protecting against intermediate overflows.
+    ///
+    /// Computes `(v1 * w1 + v2 * w2) / (w1 + w2)` using checked operations.
+    ///
+    /// # Errors
+    /// - [`OracleError::DivisionByZero`] if `w1 + w2 == 0`.
+    /// - [`OracleError::MathOverflow`] if any intermediate product or sum
+    ///   overflows `u128`.
     pub fn safe_weighted_average(v1: u128, w1: u128, v2: u128, w2: u128) -> Result<u128, OracleError> {
         let total_weight = Self::safe_add(w1, w2)?;
         if total_weight == 0 {
@@ -289,6 +437,13 @@ impl OracleContract {
     }
 
     /// Safe delta and rate-of-change calculation.
+    ///
+    /// Returns the absolute change between `old_val` and `new_val`, scaled by
+    /// 1,000 and divided by `time_delta_seconds`.
+    ///
+    /// # Errors
+    /// - [`OracleError::DivisionByZero`] if `time_delta_seconds == 0`.
+    /// - [`OracleError::MathOverflow`] if the scaled delta overflows `u128`.
     pub fn safe_calculate_rate_change(
         old_val: u128,
         new_val: u128,
@@ -312,6 +467,26 @@ impl OracleContract {
     // -----------------------------------------------------------------------
 
     /// Submit a single metric observation (Reporter only, not paused).
+    ///
+    /// The report is validated against the configured value bounds and the
+    /// timestamp of the previously stored report for `metric_name` (which must
+    /// not be greater than `timestamp`). On success the global round counter is
+    /// incremented and the report is stored as the latest value for the metric.
+    ///
+    /// # Errors
+    /// - [`OracleError::ContractPaused`] if the contract is paused.
+    /// - [`OracleError::ReporterNotAuthorized`] if `reporter` is not registered.
+    /// - [`OracleError::NotInitialized`] if the configuration is missing.
+    /// - [`OracleError::ValueOutOfBounds`] if `value` is outside
+    ///   `[min_allowed_value, max_allowed_value]`.
+    /// - [`OracleError::TimestampRegression`] if `timestamp` is older than the
+    ///   stored report's timestamp.
+    /// - [`OracleError::MathOverflow`] if the round counter would overflow.
+    ///
+    /// # Example
+    /// ```ignore
+    /// let report = client.submit_report(&reporter, &symbol_short!("MTTR"), &250, &1_000);
+    /// ```
     pub fn submit_report(
         env: Env,
         reporter: Address,
@@ -359,6 +534,16 @@ impl OracleContract {
     }
 
     /// Aggregate a vector of reports using safe checked math and median selection.
+    ///
+    /// This is a pure computation over the supplied reports: it does not check
+    /// reporter membership, report status, or `min_quorum`. `consensus_value`
+    /// is the midpoint of `min_value` and `max_value`; `mean_value` is the
+    /// arithmetic mean. `latest_timestamp` and `round_id` are the maximum values
+    /// seen across the input.
+    ///
+    /// # Errors
+    /// - [`OracleError::NoDataAvailable`] if `reports` is empty.
+    /// - [`OracleError::MathOverflow`] if the sum or midpoint overflows `u128`.
     pub fn aggregate_reports(_env: Env, reports: Vec<MetricReport>) -> Result<AggregatedMetric, OracleError> {
         let count = reports.len();
         if count == 0 {
@@ -406,6 +591,14 @@ impl OracleContract {
     }
 
     /// Read the latest reported metric for a given feed/symbol.
+    ///
+    /// The returned report is not checked for staleness; consumers should
+    /// compare `timestamp` against the current ledger time using
+    /// `OracleConfig::max_staleness_seconds`.
+    ///
+    /// # Errors
+    /// - [`OracleError::NotInitialized`] if the contract is not initialized.
+    /// - [`OracleError::NoDataAvailable`] if no report exists for the symbol.
     pub fn get_latest_metric(env: Env, metric_name: Symbol) -> Result<MetricReport, OracleError> {
         Self::require_initialized(&env)?;
         env.storage()
@@ -415,6 +608,9 @@ impl OracleContract {
     }
 
     /// Check if an address is an active reporter.
+    ///
+    /// Returns `false` for unknown addresses and for reporters that have been
+    /// removed via `remove_reporter`.
     pub fn is_reporter(env: Env, address: Address) -> bool {
         let reporters: Map<Address, bool> = env
             .storage()
@@ -425,6 +621,8 @@ impl OracleContract {
     }
 
     /// Check if the Oracle is paused.
+    ///
+    /// Returns `false` before initialization.
     pub fn is_paused(env: Env) -> bool {
         env.storage().instance().get(&ORACLE_PAUSED_KEY).unwrap_or(false)
     }

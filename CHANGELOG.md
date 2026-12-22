@@ -190,19 +190,108 @@
 
 ## Changelog Process
 
-When making an interface-affecting change, follow these steps:
+This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html). Every
+interface-affecting change to `apexchainx-contracts` must be recorded here before
+it merges.
 
-1. **Add an entry** under `[Unreleased]` in the appropriate section (`Added`, `Changed`, `Removed`, `Fixed`)
-2. **Use exact function names** as they appear in the contract interface
-3. **Mark breaking changes** explicitly with **(breaking)**
-4. **On release**, rename `[Unreleased]` to the version tag and date, then open a fresh `[Unreleased]` block
+### Required Categories
 
-### Change Categories
+Use exactly these six section headings under `[Unreleased]`, in this order. Omit a
+heading only when it has no entries.
 
 | Category | Usage |
 |----------|-------|
-| `Added` | New functions, features, or parameters |
-| `Changed` | Modifications to existing behavior (non-breaking) |
-| `Fixed` | Bug fixes or corrections |
-| `Removed` | Deprecated or deleted functionality |
-| `Security` | Vulnerability patches or security improvements |
+| `Added` | New functions, features, parameters, events, storage keys, or error variants |
+| `Changed` | Modifications to existing behavior, signatures, payloads, or schemas (breaking or not) |
+| `Deprecated` | Surfaces still present but scheduled for removal; name the replacement and target release |
+| `Removed` | Deprecated or deleted functionality; state what callers must use instead |
+| `Fixed` | Bug fixes or corrections to behavior, docs, or tooling |
+| `Security` | Vulnerability patches or security hardening |
+
+### The `[interface]` Tag (enforced by `tooling/changelogLint.ts`)
+
+`tooling/changelogLint.ts` scans the diff of a pull request and requires an
+`[interface]` tag on the changelog entry whenever the change touches any of:
+
+- a `pub fn` in the contract crate (including signature or visibility changes),
+- a `#[contracttype]` struct or enum (field additions, removals, renames, type changes),
+- a `DataKey::` variant or any instance/persistent storage key constant,
+- an `Error::` / `SLAError` variant (addition, removal, or numeric code change).
+
+Run the linter locally before pushing:
+
+```bash
+npx ts-node tooling/changelogLint.ts --base origin/main
+# or via the just recipe
+just changelog-lint
+```
+
+An entry that trips the linter looks like this:
+
+```markdown
+- [interface] `get_config_count` now reads an O(1) cached counter instead of
+  deserializing the config map (#606).
+```
+
+If the linter flags a change that is genuinely not interface-affecting, do not
+suppress it — either the change touches a guarded surface (fix the entry) or the
+guard list in `tooling/changelogLint.ts` needs a reviewed update.
+
+### Recording Breaking Contract Changes
+
+A breaking change is any change that can cause an existing backend, indexer, or
+peer contract to misread state, fail a handshake, or decode the wrong payload.
+Mark it with **(breaking)** and describe **all four impact dimensions** that
+apply:
+
+1. **API signature impact** — which function changed, how, and what callers must do.
+2. **Event topic/payload impact** — topic version bump, added/removed/reordered
+   payload fields, or new event symbols.
+3. **Storage schema impact** — new/changed `DataKey::` variants, `STORAGE_VERSION`
+   bump, and the migration arm that handles it.
+4. **Migration notes** — the exact `migrate()` behavior, backfill (or explicit
+   absence of backfill), and any co-bump requirements.
+
+Example entry:
+
+```markdown
+### Changed
+- [interface] **`pause` now requires a `reason: String` parameter (breaking).**
+  - API: `pause(caller, reason)` — callers must pass a reason string; the old
+    one-argument form no longer compiles.
+  - Events: `cfg_frz` payload gains a trailing `reason` field (additive, no
+    topic version bump).
+  - Storage: pause metadata is stored under a new `PAUSE_INFO` key;
+    `STORAGE_VERSION` bumped 2 → 3.
+  - Migration: `migrate()` v2 → v3 arm initializes `PAUSE_INFO` to an empty
+    vector (no backfill — pre-existing pauses have no recorded reason).
+```
+
+Example entry for an event ABI break:
+
+```markdown
+### Changed
+- [interface] **Breaking event ABI generation 2 (#675) (breaking).**
+  - Events: topics carry per-name versions; `set_int` advances to v2 while
+    unchanged names retain v1.
+  - Storage/result schema: `STORAGE_VERSION` and `RESULT_SCHEMA_VERSION` are
+    co-bumped per the global breaking-change policy (#497).
+  - Migration: see `docs/EVENT_VERSION_MIGRATION.md`.
+```
+
+### Workflow
+
+1. **Add an entry** under `[Unreleased]` in the appropriate category, prefixed
+   with `[interface]` when the linter requires it.
+2. **Use exact function names** as they appear in the contract interface.
+3. **Mark breaking changes** explicitly with **(breaking)** and cover the four
+   impact dimensions above.
+4. **Cross-check the relevant policy doc** before merging:
+   - [docs/CONTRACT_API_COMPATIBILITY.md](docs/CONTRACT_API_COMPATIBILITY.md) — what counts as a compatible API change
+   - [docs/API_STABILITY_SCORECARD.md](docs/API_STABILITY_SCORECARD.md) — stability scoring for types, errors, events, and storage keys
+   - [docs/EVENT_COMPATIBILITY_POLICY.md](docs/EVENT_COMPATIBILITY_POLICY.md) — event topic/payload versioning rules
+   - [docs/CONTRACT_SHAPE_CHANGE_CHECKLIST.md](docs/CONTRACT_SHAPE_CHANGE_CHECKLIST.md) — release-readiness checklist for storage keys, `STORAGE_VERSION`, and event shape changes
+   - [docs/RELEASE_PREFLIGHT.md](docs/RELEASE_PREFLIGHT.md) — preflight gates that must pass before a release is cut
+5. **On release**, rename `[Unreleased]` to the version tag and date, then open a
+   fresh `[Unreleased]` block.

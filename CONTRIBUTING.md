@@ -10,11 +10,13 @@ expertise help make this project better for everyone in the Stellar ecosystem.
 - [Ways to Contribute](#ways-to-contribute)
 - [Good First Issues](#good-first-issues)
 - [Getting Started](#getting-started)
+- [Local Development Workflow](#local-development-workflow)
 - [Development Workflow](#development-workflow)
 - [Code Style Guidelines](#code-style-guidelines)
 - [Pull Request Guidelines](#pull-request-guidelines)
 - [Testing Guidelines](#testing-guidelines)
 - [Dependency Hygiene](#-dependency-hygiene)
+- [Local Tooling](#-local-tooling)
 - [Documentation Guidelines](#documentation-guidelines)
 - [Security Guidelines](#security-guidelines)
 - [SLAError Addition Workflow](#slaerror-addition-workflow)
@@ -163,6 +165,201 @@ just ci
 > fresh shell or a `rustup update` is safe and will only download what is
 > missing or outdated.
 
+---
+
+## 🛠️ Local Development Workflow
+
+This section lists the exact commands CI runs for the Soroban contracts so you
+can reproduce every gate locally before opening a pull request. The commands
+below mirror [`.github/workflows/ci.yml`](.github/workflows/ci.yml),
+[`.github/workflows/fuzz.yml`](.github/workflows/fuzz.yml),
+[`.github/workflows/coverage.yml`](.github/workflows/coverage.yml), the
+[`justfile`](justfile), and the scripts under `scripts/`.
+
+> **New here?** Start with [`docs/ONBOARDING.md`](docs/ONBOARDING.md) and
+> [`docs/QUICKSTART.md`](docs/QUICKSTART.md) for a guided tour, then come back
+> here for the full command reference.
+
+### Prerequisites
+
+| Tool | Version / Notes | Install |
+|------|-----------------|---------|
+| `rustup` + Rust | Pinned by [`rust-toolchain.toml`](rust-toolchain.toml) (`1.94.1`) with `rustfmt` and `clippy` | https://rustup.rs |
+| `wasm32-unknown-unknown` target | Added by `just bootstrap` | `rustup target add wasm32-unknown-unknown` |
+| `just` | Command runner used by all recipes below | `brew install just` · `cargo install just` · https://just.systems |
+| Node.js | `>= 18` (required for the TypeScript parity tests and size/security scripts) | https://nodejs.org |
+| `cargo-fuzz` + nightly | Only needed for fuzzing (see [Fuzzing](#fuzzing)) | `cargo install cargo-fuzz --locked` |
+
+Run `just bootstrap` once to install the pinned toolchain, the WASM target, and
+verify `cargo` is on `PATH`. `rustup` reads `rust-toolchain.toml` automatically,
+so every `cargo` command below uses the same compiler version as CI.
+
+### Quick Reference: CI-Equivalent Commands
+
+All commands are run from the repository root unless noted otherwise.
+
+```bash
+# 1. Formatting (CI: "Format check")
+cargo fmt --all -- --check
+
+# 2. Linting — all targets, warnings are errors (CI: "Clippy")
+cargo clippy --all-targets -- -D warnings
+
+# 3. Unit + integration tests (CI: "Test")
+cargo test --all-targets
+
+# 4. no_std / WASM build check (CI: "no_std check")
+bash scripts/check-no-std.sh
+
+# 5. Orphan module lint (CI: "Orphan module check")
+bash scripts/check-orphan-modules.sh
+
+# 6. WASM size budget (CI: "WASM size budget")
+npx tsx scripts/check-wasm-size.ts
+
+# 7. Backend parity coverage (CI: "Parity coverage")
+npx tsx scripts/check-parity-coverage.ts
+
+# 8. Security gate (CI: "Security gate")
+npx tsx scripts/security-gate.ts
+
+# 9. TypeScript parity tests (CI: "TS parity tests")
+npx tsx scripts/run-ts-tests.ts
+```
+
+Or run the whole suite in one shot with the `just` recipe that CI uses:
+
+```bash
+just ci
+```
+
+### Step-by-Step Details
+
+#### Formatting
+
+```bash
+cargo fmt --all -- --check
+```
+
+Fix formatting automatically with `cargo fmt --all`.
+
+#### Linting
+
+```bash
+cargo clippy --all-targets -- -D warnings
+```
+
+`--all-targets` includes tests, benches, and examples — the same scope CI uses.
+Any warning fails the gate.
+
+#### Tests
+
+```bash
+# Full suite
+cargo test --all-targets
+
+# Verbose output for a single failing test
+cargo test test_sla_boundary_conditions -- --nocapture
+```
+
+The TypeScript parity tests validate that the backend adapter's expectations
+match the contract's result schema and event payloads:
+
+```bash
+npx tsx scripts/run-ts-tests.ts
+```
+
+#### no_std / WASM Build Check
+
+```bash
+bash scripts/check-no-std.sh
+```
+
+This builds the crate for `wasm32-unknown-unknown` and verifies it compiles
+without the standard library. You can also run the underlying check directly:
+
+```bash
+cargo check --target wasm32-unknown-unknown --lib
+```
+
+#### Orphan Module Lint
+
+```bash
+bash scripts/check-orphan-modules.sh
+```
+
+Every `.rs` file under `src/` must be declared as a module in `src/lib.rs` (or
+a parent module). Scratch files belong in `/tmp` or the fuzz corpus — see
+[`CODING_STYLE.md`](CODING_STYLE.md) Part 4 (#491).
+
+#### WASM Size Budget
+
+```bash
+npx tsx scripts/check-wasm-size.ts
+```
+
+Fails if the compiled contract WASM exceeds the size budget enforced in CI.
+Build the release artifact first if the script requires it:
+
+```bash
+cargo build --release --target wasm32-unknown-unknown
+```
+
+#### Parity Coverage
+
+```bash
+npx tsx scripts/check-parity-coverage.ts
+```
+
+Verifies that every contract result/event shape is covered by the backend
+parity fixtures. See [`docs/API_STABILITY_SCORECARD.md`](docs/API_STABILITY_SCORECARD.md)
+for the stability tiers these checks protect.
+
+#### Security Gate
+
+```bash
+npx tsx scripts/security-gate.ts
+```
+
+Runs the repository's automated security checks (dependency audit, forbidden
+patterns, secret scanning). Run it before requesting review on any PR that
+touches dependencies, auth, or storage.
+
+### Fuzzing
+
+Fuzzing uses `cargo-fuzz` and requires a nightly toolchain. The fuzz targets
+live in [`apexchainx_calculator/fuzz/`](apexchainx_calculator/fuzz/README.md).
+
+```bash
+# One-time setup
+cargo install cargo-fuzz --locked
+rustup toolchain install nightly
+
+# Build all fuzz targets (CI: fuzz.yml build step)
+cd apexchainx_calculator
+cargo +nightly fuzz build
+
+# Run a target for a bounded time (CI runs short smoke runs)
+cargo +nightly fuzz run fuzz_calculate_sla -- -max_total_time=60
+
+# List available targets
+cargo +nightly fuzz list
+```
+
+See [`docs/FUZZING_GUARANTEES.md`](docs/FUZZING_GUARANTEES.md) for the
+invariants each target asserts and
+[`apexchainx_calculator/fuzz/README.md`](apexchainx_calculator/fuzz/README.md)
+for corpus management and reproduction steps.
+
+### Related Documentation
+
+- [`docs/ONBOARDING.md`](docs/ONBOARDING.md) — contributor onboarding walkthrough
+- [`docs/QUICKSTART.md`](docs/QUICKSTART.md) — fastest path to a running local setup
+- [`docs/FUZZING_GUARANTEES.md`](docs/FUZZING_GUARANTEES.md) — fuzzing invariants and guarantees
+- [`apexchainx_calculator/fuzz/README.md`](apexchainx_calculator/fuzz/README.md) — fuzz target usage and corpus
+- [`justfile`](justfile) — all `just` recipes (`just ci`, `just machete`, `just udeps`, …)
+- [`.github/workflows/ci.yml`](.github/workflows/ci.yml) — authoritative CI pipeline
+
 ## 📝 Development Workflow
 
 ### Step 1: Create a Feature Branch
@@ -218,6 +415,10 @@ cargo fmt -- --check
 # Verify no-std compliance
 cargo check --target wasm32-unknown-unknown --lib
 ```
+
+For the complete CI-equivalent command list (orphan module lint, WASM size
+budget, parity coverage, security gate, TS parity tests, and fuzzing), see
+[Local Development Workflow](#local-development-workflow).
 
 #### Frontend
 
@@ -529,6 +730,70 @@ just ci
 > the nightly Rust toolchain. The `just udeps` recipe handles this automatically
 > by invoking `cargo +nightly-2026-02-01 udeps` (pinned for ethnum 1.5.0
 > compatibility — see the recipe comment).
+
+## 🛠️ Local Tooling
+
+These tools are optional for local development. They do not change any CI
+workflow behavior; CI continues to run the checks it already runs.
+
+### Pinned Rust Toolchain
+
+The repository pins Rust `1.94.1` in [`rust-toolchain.toml`](rust-toolchain.toml)
+(including the `rustfmt` and `clippy` components and the
+`wasm32-unknown-unknown` target). `rustup` reads this file automatically, so
+every `cargo` command run from the repository root uses the same compiler
+version as CI — no manual `rustup override` is needed.
+
+```bash
+# Confirm the active toolchain matches the pin
+rustc --version   # should report 1.94.1
+```
+
+If you need to install it explicitly, run `rustup toolchain install 1.94.1`
+(or simply `just bootstrap`).
+
+### Pre-Commit Hooks (fmt / clippy)
+
+An optional [`.pre-commit-config.yaml`](.pre-commit-config.yaml) is provided to
+catch formatting and lint issues before you push. It is opt-in and only runs
+locally.
+
+```bash
+# One-time install (requires pre-commit: https://pre-commit.com)
+pip install pre-commit
+pre-commit install
+
+# Run the hooks manually against all files
+pre-commit run --all-files
+```
+
+The hooks run `cargo fmt -- --check` and `cargo clippy -- -D warnings` against
+the contract crate. To skip them for a single commit, use
+`git commit --no-verify`.
+
+### Dependency Policy Checks (`cargo deny`)
+
+[`deny.toml`](deny.toml) configures license, advisory, and banned-crate checks
+for Rust dependencies. Run it locally with:
+
+```bash
+# One-time install
+cargo install cargo-deny --locked
+
+# Run all checks (licenses, advisories, bans, sources)
+cd apexchainx_calculator
+cargo deny check
+```
+
+You can scope a run to a single check, e.g. `cargo deny check advisories` or
+`cargo deny check licenses`.
+
+### Local Fuzz Targets
+
+Fuzz targets live under `apexchainx_calculator/fuzz/`. Each target is listed
+with an example invocation and its expected runtime in
+[`apexchainx_calculator/fuzz/README.md`](apexchainx_calculator/fuzz/README.md).
+Fuzzing is a local-only activity and is not part of CI.
 
 ## 📚 Documentation Guidelines
 
