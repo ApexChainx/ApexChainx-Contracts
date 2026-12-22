@@ -17,11 +17,9 @@ pub enum IdentifierError {
 /// ASCII letters, digits, underscores, or hyphens.
 #[must_use]
 pub fn validate_identifier(value: &str, max_len: usize) -> Result<(), IdentifierError> {
-    let bytes = value.as_bytes();
+    super::require_non_empty(value).map_err(|_| IdentifierError::Empty)?;
 
-    if bytes.is_empty() {
-        return Err(IdentifierError::Empty);
-    }
+    let bytes = value.as_bytes();
 
     if bytes.len() > max_len {
         return Err(IdentifierError::TooLong);

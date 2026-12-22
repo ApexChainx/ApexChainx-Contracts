@@ -60,9 +60,7 @@ pub fn normalize_severity_name(value: &str) -> Option<&'static str> {
 /// Validates a severity name and returns its canonical variant.
 #[must_use]
 pub fn validate_severity_name(value: &str) -> Result<SeverityName, SeverityNameError> {
-    if value.is_empty() {
-        return Err(SeverityNameError::Empty);
-    }
+    super::require_non_empty(value).map_err(|_| SeverityNameError::Empty)?;
 
     parse_severity_name(value).ok_or(SeverityNameError::Unknown)
 }

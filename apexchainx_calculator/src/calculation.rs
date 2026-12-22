@@ -112,6 +112,38 @@ pub fn normalize_severity_symbol(severity: &Symbol) -> Symbol {
     Symbol::new(severity.env(), canonical)
 }
 
+/// Returns the ledger timestamp used as the authoritative "now" for SLA
+/// calculations and telemetry windows.
+///
+/// # Timestamp source invariants
+///
+/// - Soroban exposes time as `u64` Unix **seconds** via `Env::ledger()`.
+/// - The value is fixed for the duration of a ledger and never decreases
+///   across ledgers, so `saturating_sub` is sufficient for elapsed-time checks.
+/// - There is no wall-clock or SDK-side clock fallback: using anything other
+///   than the ledger timestamp would make results non-deterministic.
+///
+/// All reads go through this helper so the source can be audited in one place.
+#[must_use]
+pub(crate) fn ledger_timestamp(env: &Env) -> u64 {
+    env.ledger().timestamp()
+}
+
+/// Clamps a ledger timestamp into the `u32` lane used by telemetry storage.
+///
+/// Telemetry packs timestamps into 32-bit lanes. Rather than truncating (which
+/// would wrap at `u32::MAX + 1` seconds and make a future timestamp look like
+/// a past one), out-of-range values saturate. This preserves the existing
+/// behavior while documenting the invariant explicitly.
+#[must_use]
+pub(crate) const fn timestamp_lane_value(now: u64) -> u32 {
+    if now > 4_294_967_295u64 {
+        u32::MAX
+    } else {
+        now as u32
+    }
+}
+
 /// Calculate the SLA outcome for an outage event (delegated implementation).
 ///
 /// See [`crate::SLACalculatorContract::calculate_sla`] for the full API
@@ -159,7 +191,7 @@ pub fn calculate_sla(
         mttr_minutes,
         &cfg,
         config_version_hash,
-        env.ledger().timestamp(),
+        ledger_timestamp(env),
     )?;
 
     // ── Phase 3: State mutation (storage writes only) ─────────────────
@@ -297,7 +329,7 @@ pub fn calculate_sla_view(
         mttr_minutes,
         &cfg,
         config_version_hash,
-        env.ledger().timestamp(),
+        ledger_timestamp(env),
     )
 }
 
@@ -535,7 +567,7 @@ pub fn record_severity_telemetry(env: &Env, severity: &Symbol, met: bool) {
     let mut last_calculations = load_counts(env, &LAST_CALCULATION_TS_KEY);
     let mut last_violations = load_counts(env, &LAST_VIOLATION_TS_KEY);
 
-    let now = env.ledger().timestamp();
+    let now = ledger_timestamp(env);
     let week_seconds = 7u64 * 24u64 * 60u64 * 60u64;
     let last_calc = count_lane(last_calculations, index) as u64;
     let last_violation = count_lane(last_violations, index) as u64;
@@ -557,11 +589,7 @@ pub fn record_severity_telemetry(env: &Env, severity: &Symbol, met: bool) {
         violations = set_count_lane(violations, index, count_lane(violations, index).saturating_add(1));
     }
 
-    let current_ts = if now > u64::from(u32::MAX) {
-        u32::MAX
-    } else {
-        now as u32
-    };
+    let current_ts = timestamp_lane_value(now);
     last_calculations = set_count_lane(last_calculations, index, current_ts);
     if !met {
         last_violations = set_count_lane(last_violations, index, current_ts);
@@ -598,7 +626,7 @@ pub fn record_severity_telemetry(env: &Env, severity: &Symbol, met: bool) {
 /// here (#1167).
 pub fn record_custom_severity_telemetry(env: &Env, met: bool) {
     let mut counters = load_counts(env, &CUSTOM_TELEMETRY_KEY);
-    let now = env.ledger().timestamp();
+    let now = ledger_timestamp(env);
     let week_seconds = 7u64 * 24u64 * 60u64 * 60u64;
     let last_calc = count_lane(counters, 2) as u64;
     let last_violation = count_lane(counters, 3) as u64;
@@ -616,11 +644,7 @@ pub fn record_custom_severity_telemetry(env: &Env, met: bool) {
         counters = set_count_lane(counters, 1, count_lane(counters, 1).saturating_add(1));
     }
 
-    let current_ts = if now > u64::from(u32::MAX) {
-        u32::MAX
-    } else {
-        now as u32
-    };
+    let current_ts = timestamp_lane_value(now);
     counters = set_count_lane(counters, 2, current_ts);
     if !met {
         counters = set_count_lane(counters, 3, current_ts);
@@ -928,5 +952,23 @@ mod tests {
 
     fn env_timestamp() -> u64 {
         0
+    }
+}
+
+mod timestamp_tests {
+    use super::timestamp_lane_value;
+
+    #[test]
+    fn test_representable_timestamps_are_unchanged() {
+        assert_eq!(timestamp_lane_value(0), 0);
+        assert_eq!(timestamp_lane_value(1), 1);
+        assert_eq!(timestamp_lane_value(1_700_000_000), 1_700_000_000);
+        assert_eq!(timestamp_lane_value(u64::from(u32::MAX)), u32::MAX);
+    }
+
+    #[test]
+    fn test_out_of_range_timestamps_clamp_instead_of_wrapping() {
+        assert_eq!(timestamp_lane_value(u64::from(u32::MAX) + 1), u32::MAX);
+        assert_eq!(timestamp_lane_value(u64::MAX), u32::MAX);
     }
 }

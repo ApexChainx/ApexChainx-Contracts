@@ -68,6 +68,22 @@ jobs:
           echo "=== Cargo.toml ==="
           cat apexchainx_calculator/Cargo.toml
 
+      # Issue #1146: Cache cargo registry/git and the crate target directory to
+      # speed up CI. The key is deterministic: it is composed of the runner OS,
+      # the pinned Rust toolchain version, the Cargo.lock hash and the hash of
+      # the crate's Cargo.toml files, so any dependency or manifest change
+      # invalidates the cache. restore-keys allow partial hits from older keys.
+      - name: Cache cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            apexchainx_calculator/target
+          key: client-${{ runner.os }}-rust-1.94.1-cargo-${{ hashFiles('**/Cargo.lock', 'apexchainx_calculator/Cargo.toml', 'apexchainx_calculator/**/Cargo.toml') }}
+          restore-keys: |
+            client-${{ runner.os }}-rust-1.94.1-cargo-
+
       - name: Cargo check
         working-directory: apexchainx_calculator
         run: |
@@ -88,6 +104,9 @@ jobs:
             exit 1
           fi
 
+      # Issue #1147: Clippy runs with -D warnings across all targets (lib, tests
+      # and benches) so lint regressions fail CI early. Fuzz targets are linted
+      # separately in the fuzz-tests job where the fuzz crate is configured.
       - name: Clippy
         working-directory: apexchainx_calculator
         run: cargo clippy --all-targets -- -D warnings
@@ -172,9 +191,25 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.94.1
 
+      # Issue #1146: Cache cargo registry/git and the crate target directory.
+      # Key composition mirrors client-checks (runner OS, pinned Rust version,
+      # Cargo.lock and Cargo.toml hashes) so dependency changes invalidate it.
+      - name: Cache cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            apexchainx_calculator/target
+          key: e2e-${{ runner.os }}-rust-1.94.1-cargo-${{ hashFiles('**/Cargo.lock', 'apexchainx_calculator/Cargo.toml', 'apexchainx_calculator/**/Cargo.toml') }}
+          restore-keys: |
+            e2e-${{ runner.os }}-rust-1.94.1-cargo-
+
       - name: Run tests
         working-directory: apexchainx_calculator
-        run: cargo test --lib
+        run: |
+          set -o pipefail
+          cargo test --lib 2>&1 | tee test-results.log
 
       # Issue #255: Result schema migration guardrail.
       # schema_migration_tests.rs contains a compile-time exhaustive SLAResult
@@ -200,6 +235,18 @@ jobs:
           path: apexchainx_calculator/test_snapshots/tests/
           retention-days: 30
 
+      # Issue #1149: Publish the cargo test log even when the job fails so
+      # failing contract jobs can be triaged from the artifact without
+      # re-running CI. Artifact name and path are deterministic.
+      - name: Upload test results log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-test-results
+          path: apexchainx_calculator/test-results.log
+          retention-days: 30
+          if-no-files-found: ignore
+
   fuzz-tests:
     name: Fuzz Tests (proptest)
     runs-on: ubuntu-latest
@@ -214,6 +261,9 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.94.1
 
+      # Issue #1146: Cache key includes the pinned Rust toolchain version and
+      # Cargo.toml hashes in addition to Cargo.lock so manifest changes
+      # invalidate the cache deterministically.
       - name: Cache cargo registry
         uses: actions/cache@v4
         with:
@@ -221,13 +271,32 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: fuzz-${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: fuzz-${{ runner.os }}-rust-1.94.1-cargo-${{ hashFiles('**/Cargo.lock', 'apexchainx_calculator/Cargo.toml', 'apexchainx_calculator/**/Cargo.toml') }}
           restore-keys: |
-            fuzz-${{ runner.os }}-cargo-
+            fuzz-${{ runner.os }}-rust-1.94.1-cargo-
+
+      # Issue #1147: Lint the fuzz crate with -D warnings across all targets so
+      # lint regressions in fuzz code fail CI early.
+      - name: Clippy (fuzz targets)
+        working-directory: apexchainx_calculator/fuzz
+        run: cargo clippy --all-targets -- -D warnings
 
       - name: Run property-based fuzz tests
         working-directory: apexchainx_calculator
-        run: "cargo test --lib fuzz_tests::"
+        run: |
+          set -o pipefail
+          cargo test --lib fuzz_tests:: 2>&1 | tee fuzz-test-results.log
+
+      # Issue #1149: Publish the fuzz test log even when the job fails so
+      # failing fuzz jobs can be triaged from the artifact without re-running.
+      - name: Upload fuzz test results log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-test-results
+          path: apexchainx_calculator/fuzz-test-results.log
+          retention-days: 30
+          if-no-files-found: ignore
 
   # Issue #388: run the config-mutation-sequence fuzz target for a fixed number
   # of iterations as a regression test. A fixed seed keeps the run reproducible;
@@ -295,6 +364,9 @@ jobs:
         with:
           node-version: '22'
 
+      # Issue #1146: Cache key includes the pinned Rust toolchain version and
+      # Cargo.toml hashes in addition to Cargo.lock so manifest changes
+      # invalidate the cache deterministically.
       - name: Cache cargo registry
         uses: actions/cache@v4
         with:
@@ -302,9 +374,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ts-parity-${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ts-parity-${{ runner.os }}-rust-1.94.1-cargo-${{ hashFiles('**/Cargo.lock', 'apexchainx_calculator/Cargo.toml', 'apexchainx_calculator/**/Cargo.toml') }}
           restore-keys: |
-            ts-parity-${{ runner.os }}-cargo-
+            ts-parity-${{ runner.os }}-rust-1.94.1-cargo-
 
       - name: Install Node dependencies
         run: npm ci
