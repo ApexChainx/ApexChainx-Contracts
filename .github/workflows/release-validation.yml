@@ -11,6 +11,11 @@
 #   4. WASM artifact hash is deterministic and recorded
 #   5. Smoke-test expectations are met (contract initializes, configures,
 #      calculates, and prunes)
+#   6. Contract metadata/version consistency (issue #1152): the package
+#      version in apexchainx_calculator/Cargo.toml (and the workspace
+#      Cargo.toml when present) must match the contract metadata/version
+#      posture in src/metadata.rs and src/contract_info.rs, and the latest
+#      CHANGELOG.md entry must align with that version.
 #
 # Results are recorded in a reviewable artifact (release-validation-report)
 # that maintainers can inspect before promoting a release.
@@ -105,6 +110,130 @@ jobs:
           if [ -f validation-results/preflight/release-ticket.md ]; then
             cat validation-results/preflight/release-ticket.md >> "$GITHUB_STEP_SUMMARY"
           fi
+
+      # -------------------------------------------------------------------
+      # Step 0: Contract metadata/version consistency (issue #1152)
+      # -------------------------------------------------------------------
+      # Deterministic check that Cargo version, contract metadata, and the
+      # changelog/release notes stay aligned. Fails the job on any mismatch
+      # with an actionable error message.
+      - name: Contract metadata/version consistency
+        id: version_consistency
+        run: |
+          set -o pipefail
+          echo "=== Contract metadata/version consistency ==="
+          python3 - <<'PY' 2>&1 | tee validation-results/version_consistency.log
+          import re
+          import sys
+          from pathlib import Path
+
+          errors = []
+
+          def fail(msg):
+              errors.append(msg)
+              print(f"ERROR: {msg}")
+
+          def read(path):
+              p = Path(path)
+              if not p.is_file():
+                  fail(f"missing required file: {path}")
+                  return None
+              return p.read_text(encoding="utf-8")
+
+          def package_version(toml_text, label):
+              # Extract the version from the first [package] table only.
+              in_package = False
+              for line in toml_text.splitlines():
+                  stripped = line.strip()
+                  if stripped.startswith("["):
+                      in_package = stripped == "[package]"
+                      continue
+                  if in_package:
+                      m = re.match(r'^version\s*=\s*"([^"]+)"', stripped)
+                      if m:
+                          return m.group(1)
+              fail(f"could not find [package] version in {label}")
+              return None
+
+          # 1. Package version from apexchainx_calculator/Cargo.toml
+          crate_toml = read("apexchainx_calculator/Cargo.toml")
+          crate_version = package_version(crate_toml, "apexchainx_calculator/Cargo.toml") if crate_toml else None
+          if crate_version:
+              print(f"apexchainx_calculator/Cargo.toml version: {crate_version}")
+
+          # 2. Workspace Cargo.toml version, where applicable
+          root_toml = read("Cargo.toml")
+          if root_toml is not None:
+              ws_version = None
+              in_ws_package = False
+              for line in root_toml.splitlines():
+                  stripped = line.strip()
+                  if stripped.startswith("["):
+                      in_ws_package = stripped == "[workspace.package]"
+                      continue
+                  if in_ws_package:
+                      m = re.match(r'^version\s*=\s*"([^"]+)"', stripped)
+                      if m:
+                          ws_version = m.group(1)
+                          break
+              if ws_version:
+                  print(f"workspace Cargo.toml version: {ws_version}")
+                  if crate_version and ws_version != crate_version:
+                      fail(
+                          f"version mismatch: workspace Cargo.toml ({ws_version}) != "
+                          f"apexchainx_calculator/Cargo.toml ({crate_version})"
+                      )
+
+          # 3. Contract metadata/version posture in src/metadata.rs and src/contract_info.rs
+          for rel in ("apexchainx_calculator/src/metadata.rs", "apexchainx_calculator/src/contract_info.rs"):
+              text = read(rel)
+              if text is None:
+                  continue
+              # Any hard-coded semver literal in these files must match the crate version.
+              literals = set(re.findall(r'"(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)"', text))
+              for lit in sorted(literals):
+                  if crate_version and lit != crate_version:
+                      fail(
+                          f"version mismatch: {rel} declares {lit!r} but "
+                          f"apexchainx_calculator/Cargo.toml is {crate_version!r}"
+                      )
+              # If the file derives the version from CARGO_PKG_VERSION, that is aligned by construction.
+              if "CARGO_PKG_VERSION" in text:
+                  print(f"{rel}: derives version from CARGO_PKG_VERSION (aligned)")
+
+          # 4. Latest CHANGELOG.md entry must align with the crate version
+          changelog = read("CHANGELOG.md")
+          if changelog is not None and crate_version:
+              headings = re.findall(r'^##\s+\[?v?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)\]?', changelog, flags=re.MULTILINE)
+              if not headings:
+                  fail("CHANGELOG.md has no versioned '## [x.y.z]' entry")
+              else:
+                  latest = headings[0]
+                  print(f"CHANGELOG.md latest entry: {latest}")
+                  if latest != crate_version:
+                      fail(
+                          f"version mismatch: CHANGELOG.md latest entry ({latest}) != "
+                          f"apexchainx_calculator/Cargo.toml ({crate_version})"
+                      )
+
+          if errors:
+              print(f"\nContract metadata/version consistency FAILED ({len(errors)} issue(s)).")
+              sys.exit(1)
+          print("\nContract metadata/version consistency PASSED.")
+          PY
+          echo "status=PASS" >> "$GITHUB_OUTPUT"
+
+      - name: Lint changelog format
+        id: changelog_lint
+        run: |
+          set -o pipefail
+          echo "=== Changelog lint ==="
+          if [ -f tooling/changelogLint.ts ]; then
+            npx --no-install tsx tooling/changelogLint.ts 2>&1 | tee validation-results/changelog_lint.log
+          else
+            echo "tooling/changelogLint.ts not present; skipping changelog lint" | tee validation-results/changelog_lint.log
+          fi
+          echo "status=PASS" >> "$GITHUB_OUTPUT"
 
       # -------------------------------------------------------------------
       # Step 1: Lint & Format
@@ -236,6 +365,8 @@ jobs:
           steps = json.loads(os.environ["VALIDATION_STEPS"])
           labels = {
               "preflight": "Release safety preflight",
+              "version_consistency": "Contract metadata/version consistency",
+              "changelog_lint": "Changelog lint",
               "run_fmt": "Format", "run_clippy": "Clippy",
               "run_no_std_lint": "Production no_std graph", "run_wasm_check": "WASM check",
               "build_native": "Native build", "build_wasm": "WASM release build",
