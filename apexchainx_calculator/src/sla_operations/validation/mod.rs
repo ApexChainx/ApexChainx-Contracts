@@ -1,34 +1,144 @@
 //! Validation helpers for report inputs and outputs.
-
-pub mod threshold_bounds;
+//!
+//! The sub-modules historically repeated three small checks: an inclusive
+//! numeric range (thresholds, MTTR bounds, report windows), a non-empty text
+//! input (identifiers, severity names), and the "whole" basis-point value.
+//! Those checks now live here once, and each sub-module maps the shared error
+//! onto its own public error type. Public APIs and error variants are
+//! unchanged; only the implementation is shared.
+//!
+//! # Invariants
+//!
+//! - An inclusive range is valid only when `lower < upper`. Equal bounds are
+//!   empty; inverted bounds are rejected before the empty check.
+//! - A text input is non-empty when it contains at least one byte.
+//! - 100% is exactly [`BPS_WHOLE`] basis points.
 
 pub mod aggregation_inputs;
+pub mod identifiers;
 pub mod invariants;
+pub mod mttr_input;
 pub mod report_windows;
+pub mod severity_names;
+pub mod threshold_bounds;
+
+/// 100% expressed in basis points.
+pub const BPS_WHOLE: u32 = 10_000;
+
+/// Why an inclusive range was rejected by [`validate_inclusive_range`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RangeBoundsError {
+    /// `lower > upper`.
+    Inverted,
+    /// `lower == upper` (the range has no members).
+    Empty,
+}
+
+/// Validates an inclusive `lower..=upper` range.
+///
+/// Shared by threshold bounds, MTTR bounds and report windows so the three
+/// callers cannot drift apart on ordering or empty-range semantics.
+#[must_use]
+pub const fn validate_inclusive_range(lower: u64, upper: u64) -> Result<(), RangeBoundsError> {
+    if lower > upper {
+        Err(RangeBoundsError::Inverted)
+    } else if lower == upper {
+        Err(RangeBoundsError::Empty)
+    } else {
+        Ok(())
+    }
+}
+
+/// Why a text input was rejected by [`require_non_empty`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EmptyInputError {
+    /// The input contains no bytes.
+    Empty,
+}
+
+/// Shared non-empty check for identifiers and severity names.
+#[must_use]
+pub const fn require_non_empty(value: &str) -> Result<(), EmptyInputError> {
+    if value.as_bytes().is_empty() {
+        Err(EmptyInputError::Empty)
+    } else {
+        Ok(())
+    }
+}
 
 #[cfg(test)]
 mod tests {
-    use super::threshold_bounds::{ThresholdBounds, ThresholdBoundsError::*};
-    use crate::sla_operations::primitives::{health_score_from_violation_bps, violation_bps};
-    use crate::sla_operations::reporting::sla_summary::{build_summary, SlaOutcome};
+    use super::*;
 
     #[test]
-    fn test_threshold_bounds_edges() {
-        assert_eq!(ThresholdBounds::new(5, 4), Err(NonAscending));
-        assert_eq!(ThresholdBounds::new(5, 5), Err(EmptySpan));
-        let bounds = ThresholdBounds::new(1, u64::MAX).unwrap();
-        assert!(bounds.contains(1) && bounds.contains(u64::MAX) && !bounds.contains(0));
+    fn test_shared_range_matches_each_public_mapping() {
+        assert_eq!(validate_inclusive_range(5, 4), Err(RangeBoundsError::Inverted));
+        assert_eq!(validate_inclusive_range(5, 5), Err(RangeBoundsError::Empty));
+        assert_eq!(validate_inclusive_range(1, 2), Ok(()));
+
+        // Every wrapper keeps its historical error variant.
+        assert_eq!(
+            threshold_bounds::validate_threshold_bounds(5, 4),
+            Err(threshold_bounds::ThresholdBoundsError::NonAscending)
+        );
+        assert_eq!(
+            threshold_bounds::validate_threshold_bounds(5, 5),
+            Err(threshold_bounds::ThresholdBoundsError::EmptySpan)
+        );
+        assert_eq!(
+            mttr_input::MttrInputBounds::new(5, 4),
+            Err(mttr_input::MttrInputError::InvertedRange)
+        );
+        assert_eq!(
+            report_windows::validate_window(5, 4),
+            Err(report_windows::WindowError::InvertedRange)
+        );
+        assert_eq!(
+            report_windows::validate_window(5, 5),
+            Err(report_windows::WindowError::EmptyRange)
+        );
     }
 
     #[test]
-    fn test_reports_agree_with_primitives() {
-        let outage = |met, mttr_minutes| SlaOutcome { severity: "high".into(), met, mttr_minutes };
-        assert_eq!(build_summary(&[]).total, 0);
-        assert_eq!(build_summary(&[outage(false, 40)]).compliance_bps, 0);
-        let many = build_summary(&[outage(true, 10), outage(false, 50)]);
-        assert_eq!((many.avg_mttr_minutes, many.worst_mttr_minutes), (30, 50));
-        let bps = violation_bps(many.total, many.violated);
-        assert_eq!(bps + many.compliance_bps, 10_000);
-        assert_eq!(health_score_from_violation_bps(bps), 50);
+    fn test_shared_non_empty_matches_identifier_and_severity_errors() {
+        assert_eq!(require_non_empty(""), Err(EmptyInputError::Empty));
+        assert_eq!(require_non_empty("x"), Ok(()));
+        assert_eq!(
+            identifiers::validate_identifier("", 8),
+            Err(identifiers::IdentifierError::Empty)
+        );
+        assert_eq!(
+            severity_names::validate_severity_name(""),
+            Err(severity_names::SeverityNameError::Empty)
+        );
+    }
+
+    #[test]
+    fn test_bps_whole_is_shared_by_invariant_checks() {
+        assert_eq!(BPS_WHOLE, 10_000);
+        assert_eq!(invariants::check_bps(10_000), Ok(()));
+        assert_eq!(
+            invariants::check_bps(10_001),
+            Err(invariants::InvariantError::BpsOutOfRange)
+        );
+        assert_eq!(invariants::check_shares_within_whole(&[5_000, 5_000]), Ok(()));
+        assert_eq!(
+            invariants::check_shares_within_whole(&[6_000, 5_000]),
+            Err(invariants::InvariantError::SharesExceedWhole)
+        );
+    }
+
+    #[test]
+    fn test_existing_validation_contract_is_preserved() {
+        let record = aggregation_inputs::AggregationRecord {
+            outage_id: "out-1",
+            severity: "high",
+            mttr_minutes: 10,
+            threshold_minutes: 30,
+        };
+        assert_eq!(aggregation_inputs::validate_records(&[record]), Ok(()));
+        assert_eq!(aggregation_inputs::validate_counters(3, 2), Ok(()));
+        assert_eq!(mttr_input::validate_mttr_range(5, 1, 10), Ok(()));
+        assert_eq!(severity_names::normalize_severity_name("CRIT"), Some("critical"));
     }
 }

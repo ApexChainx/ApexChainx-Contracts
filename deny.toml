@@ -6,12 +6,22 @@
 #   warn   = CI prints a warning but does not fail
 #   allow  = explicitly permitted (overrides deny)
 #
-# When adding a new dependency, ensure it passes:
+# Local verification command (run before opening a PR that touches
+# Cargo.toml / Cargo.lock):
 #   cargo deny check
 #
 # To update the dependency baseline after reviewing new advisories:
 #   cargo deny init
 #   cargo deny check   (review and fix any issues)
+#
+# Reproducibility notes:
+#   - The advisory database is fetched from the RustSec advisory-db
+#     repository; pin the cargo-deny version in CI so results are stable
+#     across runs.
+#   - All policy keys below are explicit (no reliance on tool defaults),
+#     so a cargo-deny upgrade cannot silently relax the gate.
+#   - This file is the single source of truth for dependency policy; it
+#     does not alter any existing CI workflow behaviour.
 
 # ------------------------------------------------------------------
 # Advisories — vulnerability database checks
@@ -50,6 +60,10 @@ ignore = []
 # and `default` keys: every license that is not in `allow` is now denied
 # by default, which makes the old explicit deny list (GPL-family, AGPL,
 # LGPL, MPL, BSL, CC0) redundant.
+#
+# The allow-list is intentionally minimal and covers only the licenses
+# actually present in the Soroban SDK dependency graph. Any new license
+# must be reviewed and added here explicitly.
 [licenses]
 allow = [
     "MIT",
@@ -61,7 +75,15 @@ allow = [
     "BSD-3-Clause",
     "Unicode-3.0",
 ]
+# Reject crates whose license expression cannot be resolved with high
+# confidence, rather than guessing.
 confidence-threshold = 0.8
+# Fail on crates that declare no license at all.
+unlicensed = "deny"
+# Fail on crates that declare a license not present in `allow`.
+allow-osi-fsf-free = "neither"
+copyleft = "deny"
+default = "deny"
 
 # ------------------------------------------------------------------
 # Dependency version bans
@@ -85,10 +107,19 @@ confidence-threshold = 0.8
 multiple-versions = "warn"
 wildcards = "deny"
 highlight = "all"
+# Deny duplicate crates that are known to be problematic (e.g. multiple
+# copies of a crypto primitive). Kept empty by default; add entries only
+# with a justification comment.
+deny = []
 skip = []
 # When adding a skip entry, include the crate name and a brief
 # justification:
 # skip = [
+#   { name = "example-crate", version = "0.2" },
+# ]
+# When adding a deny entry, include the crate name and a brief
+# justification:
+# deny = [
 #   { name = "example-crate", version = "0.2" },
 # ]
 
@@ -102,4 +133,6 @@ skip = []
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# No git dependencies are permitted; all crates must come from crates.io
+# so builds are reproducible and auditable.
 allow-git = []

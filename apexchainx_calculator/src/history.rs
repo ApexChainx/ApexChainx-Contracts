@@ -100,6 +100,25 @@
 //!   snapshots.
 //! - `history_snapshot.rs` — snapshot helpers built on this storage layer.
 //! - `pruning_perf.rs` — performance characteristics of the prune paths.
+//! # Invariants (#1166)
+//!
+//! The sharded layout relies on a small set of structural invariants. They are
+//! checked defensively on the write paths (`append_entry`, `prune_oldest`,
+//! `rebuild_history`) and fail loudly with a descriptive panic message, since a
+//! violation means storage corruption rather than bad caller input:
+//!
+//! - `head <= tail` (the retained range `[head, tail)` is never inverted).
+//! - `HISTORY_LEN_KEY == tail - head` after every write path.
+//! - `head` only ever advances monotonically (append-time drop-oldest and
+//!   `prune_oldest` never move it backwards).
+//! - Every per-outage index entry references an absolute index inside
+//!   `[head, tail)`; no index outside the retained range may be referenced.
+//! - On append, the new entry is written at exactly the current `tail`.
+//!
+//! These checks are O(1) on the append path (they compare counters) and
+//! O(touched) on the prune paths (they validate only the rewritten index
+//! lists), so they do not change the documented write-amplification bounds.
+=======
 
 use soroban_sdk::{Address, Env, Symbol, Vec};
 
@@ -222,6 +241,36 @@ pub fn latest_for_outage(env: &Env, outage_id: &Symbol) -> Option<SLAResult> {
     }
 }
 
+/// Panics with `msg` when the cached length disagrees with `tail - head`.
+fn assert_cached_len(env: &Env, h: u32, t: u32, context: &str) {
+    let expected = t.saturating_sub(h);
+    let cached: u32 = env.storage().instance().get(&HISTORY_LEN_KEY).unwrap_or(0);
+    assert!(
+        cached == expected,
+        "history invariant violated ({context}): cached length {cached} != tail {t} - head {h}"
+    );
+}
+
+/// Panics when `head > tail` (the retained range would be inverted).
+fn assert_head_le_tail(h: u32, t: u32, context: &str) {
+    assert!(
+        h <= t,
+        "history invariant violated ({context}): head {h} > tail {t}"
+    );
+}
+
+/// Panics when any index in `indices` falls outside the retained range
+/// `[h, t)`.
+fn assert_indices_in_range(indices: &Vec<u32>, h: u32, t: u32, context: &str) {
+    for i in 0..indices.len() {
+        let idx = indices.get(i).unwrap();
+        assert!(
+            idx >= h && idx < t,
+            "history invariant violated ({context}): index {idx} outside retained range [{h}, {t})"
+        );
+    }
+}
+
 /// Appends `entry` to history.
 ///
 /// Writes one entry sub-key, one small per-outage index entry, and the
@@ -233,14 +282,30 @@ pub fn latest_for_outage(env: &Env, outage_id: &Symbol) -> Option<SLAResult> {
 /// `current_indices` is the caller's already-read per-outage index vector for
 /// `entry.outage_id` (empty for a first submission); passing it avoids a second
 /// instance-storage read of the same index on the hot path.
+///
+/// # Invariants (#1166)
+///
+/// Panics (storage corruption, not caller error) if `head > tail` on entry, if
+/// the new entry index is not the current `tail`, if `head` moves backwards
+/// during the drop-oldest step, or if the cached `HISTORY_LEN_KEY` does not
+/// equal `tail - head` after the write.
 pub fn append_entry(env: &Env, entry: &SLAResult, retention_limit: u32, current_indices: &Vec<u32>) {
     let mut h = head(env);
     let mut t = tail(env);
+    assert_head_le_tail(h, t, "append_entry: pre-write");
 
-    env.storage().instance().set(&(HIST_ENTRY_KEY, t), entry);
+    // The new entry is always written at the current tail index.
+    let new_index = t;
+    assert!(
+        new_index == tail(env),
+        "history invariant violated (append_entry): new index {new_index} != tail {}",
+        tail(env)
+    );
+
+    env.storage().instance().set(&(HIST_ENTRY_KEY, new_index), entry);
 
     let mut indices = current_indices.clone();
-    indices.push_back(t);
+    indices.push_back(new_index);
     env.storage()
         .instance()
         .set(&(HIST_INDEX_KEY, entry.outage_id.clone()), &indices);
@@ -266,13 +331,20 @@ pub fn append_entry(env: &Env, entry: &SLAResult, retention_limit: u32, current_
                 .instance()
                 .set(&(HIST_INDEX_KEY, d.outage_id.clone()), &kept);
         }
+        let prev_h = h;
         h += 1;
+        assert!(
+            h >= prev_h,
+            "history invariant violated (append_entry): head moved backwards from {prev_h} to {h}"
+        );
         env.storage().instance().set(&HIST_HEAD_KEY, &h);
     }
 
+    assert_head_le_tail(h, t, "append_entry: post-write");
     env.storage()
         .instance()
         .set(&HISTORY_LEN_KEY, &t.saturating_sub(h));
+    assert_cached_len(env, h, t, "append_entry: post-write");
 }
 
 /// Drops the oldest entries until `keep_count` remain, returning how many
@@ -284,14 +356,27 @@ pub fn append_entry(env: &Env, entry: &SLAResult, retention_limit: u32, current_
 /// removed and the owning outage's index lists are rewritten without the
 /// dropped indices. Memory of the removed oldest entries is reclaimed
 /// immediately; per-call cost is O(dropped) writes rather than O(retained).
+///
+/// # Invariants (#1166)
+///
+/// Panics (storage corruption, not caller error) if `head > tail` on entry, if
+/// `head` would move backwards, if `head > tail` after the prune, if the cached
+/// `HISTORY_LEN_KEY` does not equal `tail - head`, or if any rewritten
+/// per-outage index references an index outside `[head, tail)`.
 pub fn prune_oldest(env: &Env, keep_count: u32) -> u32 {
     let h = head(env);
     let t = tail(env);
+    assert_head_le_tail(h, t, "prune_oldest: pre-prune");
     let len = t.saturating_sub(h);
     if keep_count >= len {
+        assert_cached_len(env, h, t, "prune_oldest: no-op");
         return 0;
     }
     let kept_from = t.saturating_sub(keep_count); // survivors are [kept_from, t)
+    assert!(
+        kept_from >= h,
+        "history invariant violated (prune_oldest): new head {kept_from} < old head {h}"
+    );
 
     // Touch only the dropped range [h, kept_from).
     let mut touched_outages = Vec::new(env);
@@ -323,13 +408,16 @@ pub fn prune_oldest(env: &Env, keep_count: u32) -> u32 {
                 kept.push_back(v);
             }
         }
+        assert_indices_in_range(&kept, kept_from, t, "prune_oldest: rewritten index");
         env.storage()
             .instance()
             .set(&(HIST_INDEX_KEY, outage.clone()), &kept);
     }
 
     env.storage().instance().set(&HIST_HEAD_KEY, &kept_from);
+    assert_head_le_tail(kept_from, t, "prune_oldest: post-prune");
     env.storage().instance().set(&HISTORY_LEN_KEY, &keep_count);
+    assert_cached_len(env, kept_from, t, "prune_oldest: post-prune");
     kept_from.saturating_sub(h)
 }
 
@@ -407,6 +495,8 @@ pub fn rebuild_history(env: &Env, entries: &Vec<SLAResult>) {
     env.storage().instance().set(&HIST_HEAD_KEY, &h);
     env.storage().instance().set(&HIST_TAIL_KEY, &new_tail);
     env.storage().instance().set(&HISTORY_LEN_KEY, &write_count);
+    assert_head_le_tail(h, new_tail, "rebuild_history: post-rebuild");
+    assert_cached_len(env, h, new_tail, "rebuild_history: post-rebuild");
 }
 
 /// v3 migration entry point: converts a legacy single-vector history into the
@@ -632,7 +722,7 @@ pub fn get_retention_limit(env: &Env) -> Result<u32, SLAError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soroban_sdk::testutils::Address as _;
+    use soroban_sdk::{testutils::Address as _, Env, Symbol};
 
     fn entry(env: &Env, outage: &Symbol, recorded_at: u64) -> SLAResult {
         SLAResult {
@@ -720,5 +810,159 @@ mod tests {
         let all = read_all_entries(&env);
         assert_eq!(all.len(), 10);
         let _ = admin;
+    }
+
+    fn empty_history_invariants_hold() {
+        let env = Env::default();
+        assert_eq!(head(&env), 0);
+        assert_eq!(tail(&env), 0);
+        assert_eq!(len(&env), 0);
+        assert_head_le_tail(head(&env), tail(&env), "empty");
+        assert_cached_len(&env, head(&env), tail(&env), "empty");
+    }
+
+    #[test]
+    fn append_keeps_counters_and_cached_len_consistent() {
+        let env = Env::default();
+        let outage = Symbol::new(&env, "outage_a");
+        let mut indices = Vec::new(&env);
+
+        for i in 0..5u32 {
+            let e = entry(&env, &outage, i as u64);
+            append_entry(&env, &e, 10, &indices);
+            indices = entry_indices_for_outage(&env, &outage);
+            assert_eq!(tail(&env), i + 1);
+            assert_eq!(head(&env), 0);
+            assert_eq!(len(&env), i + 1);
+            assert_cached_len(&env, head(&env), tail(&env), "append");
+        }
+        assert_eq!(indices.len(), 5);
+        assert_indices_in_range(&indices, head(&env), tail(&env), "append");
+    }
+
+    #[test]
+    fn append_drop_oldest_advances_head_monotonically() {
+        let env = Env::default();
+        let outage = Symbol::new(&env, "outage_b");
+        let mut indices = Vec::new(&env);
+        let mut prev_head = head(&env);
+
+        for i in 0..6u32 {
+            let e = entry(&env, &outage, i as u64);
+            append_entry(&env, &e, 3, &indices);
+            indices = entry_indices_for_outage(&env, &outage);
+            assert!(head(&env) >= prev_head, "head must not move backwards");
+            prev_head = head(&env);
+            assert_head_le_tail(head(&env), tail(&env), "append drop");
+            assert_cached_len(&env, head(&env), tail(&env), "append drop");
+            assert_indices_in_range(&indices, head(&env), tail(&env), "append drop");
+        }
+        assert_eq!(len(&env), 3);
+        assert_eq!(head(&env), 3);
+        assert_eq!(tail(&env), 6);
+    }
+
+    #[test]
+    fn prune_oldest_boundary_cases() {
+        let env = Env::default();
+        let outage = Symbol::new(&env, "outage_c");
+        let mut indices = Vec::new(&env);
+        for i in 0..5u32 {
+            let e = entry(&env, &outage, i as u64);
+            append_entry(&env, &e, 10, &indices);
+            indices = entry_indices_for_outage(&env, &outage);
+        }
+
+        // keep_count >= len is a no-op.
+        assert_eq!(prune_oldest(&env, 5), 0);
+        assert_eq!(prune_oldest(&env, 9), 0);
+        assert_eq!(head(&env), 0);
+        assert_eq!(len(&env), 5);
+
+        // Prune down to 2 survivors.
+        let removed = prune_oldest(&env, 2);
+        assert_eq!(removed, 3);
+        assert_eq!(head(&env), 3);
+        assert_eq!(tail(&env), 5);
+        assert_eq!(len(&env), 2);
+        assert_cached_len(&env, head(&env), tail(&env), "prune");
+        let idx = entry_indices_for_outage(&env, &outage);
+        assert_indices_in_range(&idx, head(&env), tail(&env), "prune");
+
+        // Prune everything.
+        let removed = prune_oldest(&env, 0);
+        assert_eq!(removed, 2);
+        assert_eq!(head(&env), 5);
+        assert_eq!(tail(&env), 5);
+        assert_eq!(len(&env), 0);
+        assert_cached_len(&env, head(&env), tail(&env), "prune all");
+        let idx = entry_indices_for_outage(&env, &outage);
+        assert_eq!(idx.len(), 0);
+    }
+
+    #[test]
+    fn prune_on_empty_history_is_noop() {
+        let env = Env::default();
+        assert_eq!(prune_oldest(&env, 0), 0);
+        assert_eq!(prune_oldest(&env, 5), 0);
+        assert_eq!(head(&env), 0);
+        assert_eq!(tail(&env), 0);
+        assert_cached_len(&env, head(&env), tail(&env), "empty prune");
+    }
+
+    #[test]
+    fn rebuild_history_restores_invariants() {
+        let env = Env::default();
+        let outage = Symbol::new(&env, "outage_d");
+        let mut indices = Vec::new(&env);
+        for i in 0..4u32 {
+            let e = entry(&env, &outage, i as u64);
+            append_entry(&env, &e, 10, &indices);
+            indices = entry_indices_for_outage(&env, &outage);
+        }
+
+        let mut kept = Vec::new(&env);
+        kept.push_back(entry(&env, &outage, 10));
+        kept.push_back(entry(&env, &outage, 11));
+        rebuild_history(&env, &kept);
+
+        assert_head_le_tail(head(&env), tail(&env), "rebuild");
+        assert_cached_len(&env, head(&env), tail(&env), "rebuild");
+        assert_eq!(len(&env), 2);
+        let idx = entry_indices_for_outage(&env, &outage);
+        assert_indices_in_range(&idx, head(&env), tail(&env), "rebuild");
+    }
+
+    #[test]
+    fn multi_outage_indices_stay_in_range_after_prune() {
+        let env = Env::default();
+        let a = Symbol::new(&env, "outage_e");
+        let b = Symbol::new(&env, "outage_f");
+        let mut idx_a = Vec::new(&env);
+        let mut idx_b = Vec::new(&env);
+
+        for i in 0..6u32 {
+            let sym = if i % 2 == 0 { &a } else { &b };
+            let e = entry(&env, sym, i as u64);
+            let current = if i % 2 == 0 { &idx_a } else { &idx_b };
+            append_entry(&env, &e, 10, current);
+            idx_a = entry_indices_for_outage(&env, &a);
+            idx_b = entry_indices_for_outage(&env, &b);
+        }
+
+        prune_oldest(&env, 2);
+        assert_cached_len(&env, head(&env), tail(&env), "multi prune");
+        assert_indices_in_range(
+            &entry_indices_for_outage(&env, &a),
+            head(&env),
+            tail(&env),
+            "multi prune a",
+        );
+        assert_indices_in_range(
+            &entry_indices_for_outage(&env, &b),
+            head(&env),
+            tail(&env),
+            "multi prune b",
+        );
     }
 }

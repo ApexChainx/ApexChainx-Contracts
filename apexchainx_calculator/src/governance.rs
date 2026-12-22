@@ -1,4 +1,5 @@
-//! Two-step admin and operator transfer governance.//!
+//! Two-step admin and operator transfer governance.
+//!
 //! This module implements the two-step handoff pattern for admin and operator
 //! role transfers, plus admin renounce and single-step operator assignment.
 //! All functions require the appropriate role authorization and emit versioned
@@ -6,29 +7,87 @@
 //! proposal is pending replaces the candidate and emits a supersession event
 //! (`adm_sup`/`op_sup`) so the pending-slot history stays reconstructable.
 //!
-//! # Operator Transfer Paths
+//! Every mutating entry point is gated by `check_version` (storage schema
+//! version match) and `require_not_frozen` (see [`crate::config_freeze`]), and
+//! by the relevant role check (`require_admin` / `require_admin_address`).
+//! Event names and their versions are declared in
+//! [`crate::event_schema`]; the end-to-end scenarios are exercised in
+//! `governance_tests.rs`. For a narrative walkthrough see
+//! `docs/GOVERNANCE_REFERENCE.md` and `examples/governance-flow.md`.
 //!
-//! There are two distinct ways to change the operator role:
+//! # Admin Transfer Timeline
+//!
+//! The admin role moves through a two-step handoff:
+//!
+//! 1. **Propose** — the current admin calls [`propose_admin`]. The candidate is
+//!    stored in `PENDING_ADMIN_KEY` with the current ledger timestamp in
+//!    `PENDING_ADMIN_TS_KEY`, and an `adm_prop` event carrying `(new_admin,)`
+//!    is published. The candidate must be distinct from both the current admin
+//!    and the caller, otherwise `InvalidInput` is returned.
+//! 2. **Accept** — the proposed address calls [`accept_admin`], which requires
+//!    its own authorization (`require_auth()`). On success `ADMIN_KEY` is set to
+//!    the caller, both pending keys are removed, and an `adm_acc` event is
+//!    published.
+//!
+//! ## Supersession, cancellation and expiry
+//!
+//! - **Supersession (`adm_sup`)** — calling [`propose_admin`] while a proposal
+//!   is already pending replaces the candidate. The `adm_sup` event carrying
+//!   `(previous_candidate, new_candidate)` is published *before* the new
+//!   `adm_prop`, so indexers can reconstruct the pending slot.
+//! - **Cancellation (`adm_can`)** — the current admin can clear a pending admin
+//!   proposal, emitting `adm_can` and removing both pending keys.
+//! - **Expiry (`adm_xp`)** — a proposal is valid for
+//!   [`PROPOSAL_EXPIRY_WINDOW`] seconds (90 days) from the timestamp recorded at
+//!   proposal time. If [`accept_admin`] is called after the window has elapsed
+//!   (`now - proposed > PROPOSAL_EXPIRY_WINDOW`), an `adm_xp` event is
+//!   published, the pending keys are removed, and `ProposalExpired` is
+//!   returned. Because Soroban rolls back storage writes on error, the removal
+//!   only takes effect if the caller does not rely on the failed invocation's
+//!   state; repeated failed accepts can repeat the diagnostic.
+//!
+//! # Operator Transfer Timeline
+//!
+//! There are two distinct ways to change the operator role.
 //!
 //! ## Two-step (canonical, preferred)
 //!
-//! 1. Admin calls `propose_operator` → emits `op_prop` event, stores pending operator.
-//! 2. Proposed new operator calls `accept_operator` → emits `op_acc` event, operator is set.
+//! 1. **Propose** — the admin calls [`propose_operator`]. The candidate is
+//!    stored in `PENDING_OP_KEY` with the current ledger timestamp in
+//!    `PENDING_OP_TS_KEY`, and an `op_prop` event carrying `(new_operator,)` is
+//!    published.
+//! 2. **Accept** — the proposed address calls [`accept_operator`], which
+//!    requires its own authorization (`require_auth()`). On success
+//!    `OPERATOR_KEY` is set to the caller, both pending keys are removed, and an
+//!    `op_acc` event is published.
 //!
-//! This is the **recommended** path because it requires the new operator's explicit
-//! consent (`accept_operator` demands `require_auth()` from the proposed address).
-//! The event trail (`op_prop` → `op_acc`) provides a clear audit sequence that
-//! backend consumers can follow.
+//! This is the **recommended** path because it requires the new operator's
+//! explicit consent. The event trail (`op_prop` → `op_acc`) provides a clear
+//! audit sequence that backend consumers can follow.
+//!
+//! ### Supersession, cancellation and expiry
+//!
+//! - **Supersession (`op_sup`)** — re-proposing while a proposal is pending
+//!   publishes `op_sup` carrying `(previous_candidate, new_candidate)` before
+//!   the new `op_prop`.
+//! - **Cancellation (`op_can`)** — a pending operator proposal is cancelled
+//!   (emitting `op_can`) by [`set_operator`] or by [`renounce_admin`], so a
+//!   stale handoff can never override a direct assignment or fire on an
+//!   adminless contract.
+//! - **Expiry (`op_xp`)** — the same [`PROPOSAL_EXPIRY_WINDOW`] applies. An
+//!   [`accept_operator`] after the window publishes `op_xp`, removes the
+//!   pending keys, and returns `ProposalExpired`.
 //!
 //! ## Single-step (legacy break-glass)
 //!
-//! Admin calls `set_operator` → emits `op_set` event, operator is set immediately.
-//! If an operator proposal is pending, it is cancelled first (with an `op_can`
-//! event) so the stale handoff can never override the single-step decision. (#569)
+//! Admin calls [`set_operator`] → emits `op_set` event, operator is set
+//! immediately. If an operator proposal is pending, it is cancelled first (with
+//! an `op_can` event) so the stale handoff can never override the single-step
+//! decision. (#569)
 //!
-//! This path does **not** require the new operator's consent or signature. It was
-//! introduced in the #28-era before the two-step handoff (#64) existed and is
-//! retained as a break-glass mechanism for emergency operator replacement.
+//! This path does **not** require the new operator's consent or signature. It
+//! was introduced in the #28-era before the two-step handoff (#64) existed and
+//! is retained as a break-glass mechanism for emergency operator replacement.
 //!
 //! **Security note:** Because `set_operator` bypasses new-operator consent, a
 //! compromised admin could install an operator silently. Consumers that need to
@@ -38,35 +97,55 @@
 //!
 //! Both paths are gated by `require_not_frozen()` and the admin role check.
 //!
-//! # Operator Transfer Paths
+//! # Renounce Implications
 //!
-//! There are two distinct ways to change the operator role:
+//! [`renounce_admin`] is **irreversible**. It:
 //!
-//! ## Two-step (canonical, preferred)
+//! - sets `ADMIN_RENOUNCED_KEY` to `true`,
+//! - removes `ADMIN_KEY` (the contract becomes adminless),
+//! - removes any pending admin proposal (`PENDING_ADMIN_KEY` and
+//!   `PENDING_ADMIN_TS_KEY`),
+//! - cancels any pending operator proposal (`PENDING_OP_KEY` and
+//!   `PENDING_OP_TS_KEY`) and publishes an `op_can` event, so a stale operator
+//!   handoff cannot fire on an adminless contract,
+//! - publishes an `adm_ren` event.
 //!
-//! 1. Admin calls `propose_operator` → emits `op_prop` event, stores pending operator.
-//! 2. Proposed new operator calls `accept_operator` → emits `op_acc` event, operator is set.
+//! There is **no recovery path**: once renounced, no admin exists to call
+//! `propose_admin`, `set_operator`, or any other admin-gated function. The
+//! operator role (if set) remains, but operator changes can no longer be
+//! initiated. Treat renounce as a terminal action and verify the target
+//! deployment before invoking it.
 //!
-//! This is the **recommended** path because it requires the new operator's explicit
-//! consent (`accept_operator` demands `require_auth()` from the proposed address).
-//! The event trail (`op_prop` → `op_acc`) provides a clear audit sequence that
-//! backend consumers can follow.
+//! # Example Commands
 //!
-//! ## Single-step (legacy break-glass)
+//! Using the Soroban CLI against a deployed contract (`$CONTRACT_ID`):
 //!
-//! Admin calls `set_operator` → emits `op_set` event, operator is set immediately.
-//! If an operator proposal is pending, it is cancelled first (with an `op_can`
-//! event) so the stale handoff can never override the single-step decision. (#569)
+//! ```text
+//! # Admin handoff: propose, then the candidate accepts
+//! soroban contract invoke --id $CONTRACT_ID --source $ADMIN \
+//!   -- propose_admin --caller $ADMIN --new_admin $NEW_ADMIN
+//! soroban contract invoke --id $CONTRACT_ID --source $NEW_ADMIN \
+//!   -- accept_admin --caller $NEW_ADMIN
 //!
-//! This path does **not** require the new operator's consent or signature. It was
-//! introduced in the #28-era before the two-step handoff (#64) existed and is
-//! retained as a break-glass mechanism for emergency operator replacement.
+//! # Operator handoff: propose, then the candidate accepts
+//! soroban contract invoke --id $CONTRACT_ID --source $ADMIN \
+//!   -- propose_operator --caller $ADMIN --new_operator $NEW_OPERATOR
+//! soroban contract invoke --id $CONTRACT_ID --source $NEW_OPERATOR \
+//!   -- accept_operator --caller $NEW_OPERATOR
 //!
-//! **Security note:** Because `set_operator` bypasses new-operator consent, a
-//! compromised admin could install an operator silently. Consumers that need to
-//! distinguish consented from non-consented operator changes must check the
-//! event name: `op_set` = single-step (no consent), `op_prop`+`op_acc` =
-//! two-step (consent obtained).
+//! # Irreversible admin renounce
+//! soroban contract invoke --id $CONTRACT_ID --source $ADMIN \
+//!   -- renounce_admin --caller $ADMIN
+//! ```
+//!
+//! # Related Modules and Docs
+//!
+//! - [`crate::event_schema`] — event names, versions and emit-site audit.
+//! - [`crate::config_freeze`] — freeze gating applied to every entry point.
+//! - `governance_tests.rs` — boundary tests (expiry window ± 1s, supersession,
+//!   unauthorized accepts).
+//! - `docs/GOVERNANCE_REFERENCE.md` — operator/admin reference material.
+//! - `examples/governance-flow.md` — worked end-to-end governance flow.
 //!
 
 use soroban_sdk::{Address, Env, Symbol};
@@ -141,6 +220,22 @@ fn require_new_admin_distinct(
 
 /// Proposes a new admin. The current admin initiates; the new admin must
 /// call `accept_admin` to complete the transfer.
+///
+/// This is step 1 of the two-step admin handoff. The candidate must be
+/// distinct from both the current admin and `caller` (otherwise `InvalidInput`
+/// is returned). The proposal is recorded with the current ledger timestamp
+/// and is valid for [`PROPOSAL_EXPIRY_WINDOW`] seconds.
+///
+/// Emits `adm_prop` carrying `(new_admin,)`. If a proposal is already pending,
+/// an `adm_sup` event carrying `(previous_candidate, new_admin)` is published
+/// first so the pending-slot history stays reconstructable.
+///
+/// # Example
+///
+/// ```text
+/// soroban contract invoke --id $CONTRACT_ID --source $ADMIN \
+///   -- propose_admin --caller $ADMIN --new_admin $NEW_ADMIN
+/// ```
 pub fn propose_admin(env: &Env, caller: &Address, new_admin: &Address) -> Result<(), SLAError> {
     crate::SLACalculatorContract::check_version(env)?;
     crate::config_freeze::require_not_frozen(env)?;
@@ -176,6 +271,23 @@ pub fn propose_admin(env: &Env, caller: &Address, new_admin: &Address) -> Result
 }
 
 /// Accepts a pending admin transfer. Must be called by the proposed new admin.
+///
+/// This is step 2 of the two-step admin handoff. The caller must authorize the
+/// call (`require_auth()`) and match the pending candidate, otherwise
+/// `Unauthorized` is returned. If no proposal is pending, `NoPendingTransfer`
+/// is returned.
+///
+/// If the proposal is older than [`PROPOSAL_EXPIRY_WINDOW`], an `adm_xp` event
+/// is published, the pending keys are removed, and `ProposalExpired` is
+/// returned. On success `ADMIN_KEY` is set to `caller`, the pending keys are
+/// removed, and an `adm_acc` event is published.
+///
+/// # Example
+///
+/// ```text
+/// soroban contract invoke --id $CONTRACT_ID --source $NEW_ADMIN \
+///   -- accept_admin --caller $NEW_ADMIN
+/// ```
 pub fn accept_admin(env: &Env, caller: &Address) -> Result<(), SLAError> {
     crate::SLACalculatorContract::check_version(env)?;
     crate::config_freeze::require_not_frozen(env)?;
@@ -244,7 +356,9 @@ pub fn get_pending_admin(env: &Env) -> Result<Option<Address>, SLAError> {
 /// This is step 1 of the canonical two-step operator transfer. The proposed
 /// operator must call `accept_operator` (requiring their explicit consent via
 /// `require_auth()`) before the transfer completes. This ensures the new
-/// operator agrees to assume the role.
+/// operator agrees to assume the role. The proposal is recorded with the
+/// current ledger timestamp and is valid for [`PROPOSAL_EXPIRY_WINDOW`]
+/// seconds.
 ///
 /// Emits an `op_prop` event carrying `(new_operator,)` in the payload.
 /// If a previous proposal exists, it is **superseded** rather than silently
@@ -252,6 +366,13 @@ pub fn get_pending_admin(env: &Env) -> Result<Option<Address>, SLAError> {
 /// new_operator)` is published first, then the `op_prop` event follows. This
 /// lets indexers key on `op_sup` so the pending-slot history stays fully
 /// reconstructable. (#570)
+///
+/// # Example
+///
+/// ```text
+/// soroban contract invoke --id $CONTRACT_ID --source $ADMIN \
+///   -- propose_operator --caller $ADMIN --new_operator $NEW_OPERATOR
+/// ```
 pub fn propose_operator(env: &Env, caller: &Address, new_operator: &Address) -> Result<(), SLAError> {
     crate::SLACalculatorContract::check_version(env)?;
     crate::config_freeze::require_not_frozen(env)?;
@@ -287,10 +408,21 @@ pub fn propose_operator(env: &Env, caller: &Address, new_operator: &Address) -> 
 /// This is step 2 of the canonical two-step operator transfer. It requires
 /// the caller to be the pending operator (verified by `require_auth()` +
 /// address match), ensuring the new operator explicitly consents to the role.
+/// If no proposal is pending, `NoPendingTransfer` is returned; a mismatched
+/// caller yields `Unauthorized`.
 ///
-/// On success, the operator is set, the pending proposal is cleared, and an
-/// `op_acc` event is emitted. Consumers see a `op_prop` → `op_acc` pair in
-/// the event stream, confirming a consented handoff.
+/// If the proposal is older than [`PROPOSAL_EXPIRY_WINDOW`], an `op_xp` event
+/// is published, the pending keys are removed, and `ProposalExpired` is
+/// returned. On success, the operator is set, the pending proposal is cleared,
+/// and an `op_acc` event is emitted. Consumers see a `op_prop` → `op_acc` pair
+/// in the event stream, confirming a consented handoff.
+///
+/// # Example
+///
+/// ```text
+/// soroban contract invoke --id $CONTRACT_ID --source $NEW_OPERATOR \
+///   -- accept_operator --caller $NEW_OPERATOR
+/// ```
 pub fn accept_operator(env: &Env, caller: &Address) -> Result<(), SLAError> {
     crate::SLACalculatorContract::check_version(env)?;
     crate::config_freeze::require_not_frozen(env)?;
@@ -351,6 +483,23 @@ pub fn accept_operator(env: &Env, caller: &Address) -> Result<(), SLAError> {
     }
 
 /// Permanently renounces admin authority. Irreversible.
+///
+/// Sets `ADMIN_RENOUNCED_KEY` to `true` and removes `ADMIN_KEY`, leaving the
+/// contract adminless with **no recovery path**. Any pending admin proposal is
+/// discarded (`PENDING_ADMIN_KEY` / `PENDING_ADMIN_TS_KEY` removed), and any
+/// pending operator proposal is cancelled (`PENDING_OP_KEY` /
+/// `PENDING_OP_TS_KEY` removed) with an `op_can` event so a stale handoff
+/// cannot fire on an adminless contract. Finally an `adm_ren` event is
+/// published.
+///
+/// Requires the admin role and is blocked while the config is frozen.
+///
+/// # Example
+///
+/// ```text
+/// soroban contract invoke --id $CONTRACT_ID --source $ADMIN \
+///   -- renounce_admin --caller $ADMIN
+/// ```
 pub fn renounce_admin(env: &Env, caller: &Address) -> Result<(), SLAError> {
     crate::SLACalculatorContract::check_version(env)?;
     crate::config_freeze::require_not_frozen(env)?;
@@ -431,6 +580,13 @@ pub fn renounce_admin(env: &Env, caller: &Address) -> Result<(), SLAError> {
 /// - Requires admin role (`require_admin`).
 /// - Blocked when config is frozen (`require_not_frozen`).
 /// - Requires storage version match (`check_version`).
+///
+/// # Example
+///
+/// ```text
+/// soroban contract invoke --id $CONTRACT_ID --source $ADMIN \
+///   -- set_operator --caller $ADMIN --new_operator $NEW_OPERATOR
+/// ```
 pub fn set_operator(env: &Env, caller: &Address, new_operator: &Address) -> Result<(), SLAError> {
     crate::SLACalculatorContract::check_version(env)?;
     crate::config_freeze::require_not_frozen(env)?;

@@ -19,9 +19,9 @@ pub enum InvariantError {
     NotStrictlyAscending,
 }
 
-/// A basis-point value must be at most `10_000` (100%).
+/// A basis-point value must be at most [`super::BPS_WHOLE`] (100%).
 pub fn check_bps(value: u32) -> Result<(), InvariantError> {
-    if value > 10_000 {
+    if value > super::BPS_WHOLE {
         Err(InvariantError::BpsOutOfRange)
     } else {
         Ok(())
@@ -42,7 +42,7 @@ pub fn check_counts_add_up(parts: &[u32], total: u32) -> Result<(), InvariantErr
 /// legitimately add up to *less*.
 pub fn check_shares_within_whole(shares: &[u32]) -> Result<(), InvariantError> {
     let sum: u64 = shares.iter().map(|s| *s as u64).sum();
-    if sum > 10_000 {
+    if sum > super::BPS_WHOLE as u64 {
         Err(InvariantError::SharesExceedWhole)
     } else {
         Ok(())
