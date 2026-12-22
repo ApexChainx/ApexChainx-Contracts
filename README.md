@@ -152,6 +152,119 @@ of them are irreversible (e.g., `renounce_admin`) or have broad blast radius
 > else either requires the operator role (`calculate_sla`) or the admin role
 > (everything remaining).
 
+### Minimal End-to-End Invoke Examples
+
+The commands below use the [Stellar CLI](https://developers.stellar.org/docs/tools/developer-tools/cli/stellar-cli)
+against a deployed `apexchainx_calculator` contract. Replace the placeholder
+values (`CONTRACT_ID`, `ADMIN`, `OPERATOR`, `SOURCE`) with your own. For a
+fuller walkthrough — including config setup and custom severities — see
+[examples/initialize-and-configure.md](examples/initialize-and-configure.md)
+and the scripted invocations in `scripts/invoke-examples.ts`.
+
+#### 1. Deploy and initialize (admin)
+
+`initialize` is admin-gated and must be called exactly once. It stores the
+admin and operator addresses and seeds the default severity configuration.
+
+```bash
+# Build the WASM artifact
+cargo build --target wasm32-unknown-unknown --release
+
+# Deploy the contract and capture its ID
+CONTRACT_ID=$(stellar contract deploy \
+  --wasm target/wasm32-unknown-unknown/release/apexchainx_calculator.wasm \
+  --source "$SOURCE" \
+  --network testnet)
+
+# Initialize with admin and operator addresses
+stellar contract invoke \
+  --id "$CONTRACT_ID" \
+  --source "$ADMIN" \
+  --network testnet \
+  -- initialize \
+  --admin "$ADMIN" \
+  --operator "$OPERATOR"
+```
+
+`initialize` returns `()` on success. Calling it a second time fails with
+`AlreadyInitialized`.
+
+#### 2. Calculate SLA (operator)
+
+`calculate_sla` is operator-gated. It appends a result to history, updates
+cumulative stats and per-severity telemetry, and emits `sla_calc` and
+`set_int`
+events. Replaying the exact same outage inputs is idempotent and writes
+nothing.
+
+```bash
+stellar contract invoke \
+  --id "$CONTRACT_ID" \
+  --source "$OPERATOR" \
+  --network testnet \
+  -- calculate_sla \
+  --outage_id "outage-2024-001" \
+  --severity "high" \
+  --mttr_minutes 45
+```
+
+The returned `SLAResult` has the shape:
+
+```json
+{
+  "outage_id": "outage-2024-001",
+  "severity": "high",
+  "mttr_minutes": 45,
+  "status": "met",
+  "payment_type": "reward",
+  "rating": 95
+}
+```
+
+Exact field values depend on the configured thresholds for the severity lane;
+see [docs/config-validation.md](docs/config-validation.md) for the bounds.
+
+#### 3. Page through history (read-only)
+
+`get_history_page` is read-only and can be called by anyone, including while
+the contract is paused. It returns results oldest-first using saturating
+`offset + limit` arithmetic — see the
+[History Pagination Policy](docs/HISTORY_PAGINATION_POLICY.md) for the full
+contract.
+
+```bash
+stellar contract invoke \
+  --id "$CONTRACT_ID" \
+  --source "$SOURCE" \
+  --network testnet \
+  -- get_history_page \
+  --offset 0 \
+  --limit 10
+```
+
+The returned page is a JSON array of `SLAResult` entries (empty when `offset`
+is at or past the end of history):
+
+```json
+[
+  {
+    "outage_id": "outage-2024-001",
+    "severity": "high",
+    "mttr_minutes": 45,
+    "status": "met",
+    "payment_type": "reward",
+    "rating": 95
+  }
+]
+```
+
+Use `get_history_page_with_meta` instead when you also need `total` and
+`has_more` without a separate `get_history` call.
+
+> For the complete list of entrypoints and their auth requirements, see the
+> [Documentation Index](docs/INDEX.md) and the
+> [Contract API Compatibility](docs/CONTRACT_API_COMPATIBILITY.md) notes.
+
 ## Related Repositories
 
 | Repository | Description |

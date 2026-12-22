@@ -321,6 +321,55 @@ pub use crate::config_metadata::LAST_CFG_UPDATE_KEY;
 pub use crate::config_metadata::LCFG_UPD_ACTOR_KEY;
 
 // -----------------------------------------------------------------------
+// Typed Storage Access Helpers
+// -----------------------------------------------------------------------
+//
+// Direct `env.storage().instance().get(&KEY)` calls make it easy to pair a key
+// with the wrong Rust type or default (for example reading a u32 counter as a
+// u128). These thin wrappers put the type in the function name, so a reader can
+// see the expected shape at a glance. They do not introduce new keys, change
+// durability, or alter the stored encoding: every helper maps one-to-one onto
+// the previous `instance().get()/set()` call it replaces.
+//
+// Invariants:
+//   - A missing key returns the caller-supplied default (`unwrap_or`).
+//   - All helpers use instance storage, as the call sites did before.
+//   - Storage-version checks are unaffected; no migration is required.
+
+/// Reads a boolean from instance storage, defaulting to `default` when absent.
+#[must_use]
+pub(crate) fn get_bool(env: &Env, key: &Symbol, default: bool) -> bool {
+    env.storage().instance().get(key).unwrap_or(default)
+}
+
+/// Writes a boolean to instance storage.
+pub(crate) fn set_bool(env: &Env, key: &Symbol, value: bool) {
+    env.storage().instance().set(key, &value);
+}
+
+/// Reads a `u32` from instance storage, defaulting to `default` when absent.
+#[must_use]
+pub(crate) fn get_u32(env: &Env, key: &Symbol, default: u32) -> u32 {
+    env.storage().instance().get(key).unwrap_or(default)
+}
+
+/// Writes a `u32` to instance storage.
+pub(crate) fn set_u32(env: &Env, key: &Symbol, value: u32) {
+    env.storage().instance().set(key, &value);
+}
+
+/// Reads a `u128` from instance storage, defaulting to `default` when absent.
+#[must_use]
+pub(crate) fn get_u128(env: &Env, key: &Symbol, default: u128) -> u128 {
+    env.storage().instance().get(key).unwrap_or(default)
+}
+
+/// Writes a `u128` to instance storage.
+pub(crate) fn set_u128(env: &Env, key: &Symbol, value: u128) {
+    env.storage().instance().set(key, &value);
+}
+
+// -----------------------------------------------------------------------
 // Event Constants
 // -----------------------------------------------------------------------
 //
@@ -1362,7 +1411,7 @@ impl SLACalculatorContract {
 
         env.storage().instance().set(&ADMIN_KEY, &admin);
         env.storage().instance().set(&OPERATOR_KEY, &operator); // #28
-        env.storage().instance().set(&PAUSED_KEY, &false); // #27
+        set_bool(&env, &PAUSED_KEY, false); // #27
 
         // #29 – initialise zeroed stats
         env.storage().instance().set(
@@ -1374,14 +1423,14 @@ impl SLACalculatorContract {
                 total_penalties: 0,
             },
         );
-        env.storage().instance().set(&SEVERITY_CALC_COUNTS_KEY, &0u128);
+        set_u128(&env, &SEVERITY_CALC_COUNTS_KEY, 0);
         env.storage().instance().set(&SEVERITY_VIOL_COUNTS_KEY, &0u128);
         env.storage().instance().set(&LAST_CALCULATION_TS_KEY, &0u128);
         env.storage().instance().set(&LAST_VIOLATION_TS_KEY, &0u128);
         env.storage().instance().set(&HIST_HEAD_KEY, &0u32);
         env.storage().instance().set(&HIST_TAIL_KEY, &0u32);
         // Issue #463: initialize cached history length
-        env.storage().instance().set(&HISTORY_LEN_KEY, &0u32);
+        set_u32(&env, &HISTORY_LEN_KEY, 0);
 
         let mut configs = Map::<Symbol, SLAConfig>::new(&env);
         configs.set(
@@ -1592,7 +1641,7 @@ impl SLACalculatorContract {
             return Err(SLAError::Unauthorized);
         }
 
-        let stored: u32 = env.storage().instance().get(&STORAGE_VERSION_KEY).unwrap_or(0);
+        let stored: u32 = get_u32(&env, &STORAGE_VERSION_KEY, 0);
 
         // Already current – idempotent no-op
         if stored == STORAGE_VERSION {
@@ -1617,7 +1666,7 @@ impl SLACalculatorContract {
             // we mark the storage version as migrated. This codifies the
             // contract: migration arms must initialise newly-added keys.
             Self::init_missing_storage_defaults(&env);
-            env.storage().instance().set(&STORAGE_VERSION_KEY, &1u32);
+            set_u32(&env, &STORAGE_VERSION_KEY, 1);
             current = 1;
         }
 
@@ -1630,8 +1679,8 @@ impl SLACalculatorContract {
                 .instance()
                 .get(&HISTORY_KEY)
                 .unwrap_or_else(|| Vec::new(&env));
-            env.storage().instance().set(&HISTORY_LEN_KEY, &history.len());
-            env.storage().instance().set(&STORAGE_VERSION_KEY, &2u32);
+            set_u32(&env, &HISTORY_LEN_KEY, history.len());
+            set_u32(&env, &STORAGE_VERSION_KEY, 2);
             current = 2;
         }
 
@@ -1660,21 +1709,21 @@ impl SLACalculatorContract {
                 .unwrap_or_else(|| Map::new(&env));
             env.storage().instance().set(&CONFIG_COUNT_KEY, &configs.len());
 
-            env.storage().instance().set(&STORAGE_VERSION_KEY, &3u32);
+            set_u32(&env, &STORAGE_VERSION_KEY, 3);
             current = 3;
         }
 
         // v3 -> v4 preserves legacy sequence metadata without inventing actor
         // attribution (#671). The next successful configuration update records it.
         if current == 3 {
-            env.storage().instance().set(&STORAGE_VERSION_KEY, &4u32);
+            set_u32(&env, &STORAGE_VERSION_KEY, 4);
             current = 4;
         }
 
         // v4 -> v5 coordinates event ABI generation 2 (#497/#675).
         // Preserve history and actor attribution; only the version stamp changes.
         if current == 4 {
-            env.storage().instance().set(&STORAGE_VERSION_KEY, &5u32);
+            set_u32(&env, &STORAGE_VERSION_KEY, 5);
             current = 5;
         }
 
@@ -2166,7 +2215,7 @@ impl SLACalculatorContract {
     /// Returns `true` when the contract is paused.
     pub fn is_paused(env: Env) -> Result<bool, SLAError> {
         Self::check_version(&env)?;
-        Ok(env.storage().instance().get(&PAUSED_KEY).unwrap_or(false))
+        Ok(get_bool(&env, &PAUSED_KEY, false))
     }
 
     /// Returns pause metadata (reason + timestamp) if currently paused, else None.
@@ -2666,7 +2715,7 @@ impl SLACalculatorContract {
             .ok_or(SLAError::NotInitialized)?;
         let pending_admin: Option<Address> = env.storage().instance().get(&PENDING_ADMIN_KEY);
         let pending_operator: Option<Address> = env.storage().instance().get(&PENDING_OP_KEY);
-        let paused: bool = env.storage().instance().get(&PAUSED_KEY).unwrap_or(false);
+        let paused: bool = get_bool(&env, &PAUSED_KEY, false);
         let pause_info: Option<PauseInfo> = env.storage().instance().get(&PAUSE_INFO_KEY);
         let config_frozen: bool = config_freeze::is_config_frozen(&env);
         let config_snapshot = Self::build_config_snapshot(&env)?;
@@ -2986,7 +3035,7 @@ impl SLACalculatorContract {
     /// (de)serialise on every invocation — instance storage is read and written
     /// whole each call, so a scalar keeps unrelated operations inside budget.
     fn load_counts(env: &Env, key: &Symbol) -> u128 {
-        env.storage().instance().get(key).unwrap_or(0u128)
+        get_u128(env, key, 0)
     }
 
     /// Reads the counter lane for `index` (0..4).
@@ -3505,7 +3554,7 @@ impl SLACalculatorContract {
     }
 
     fn require_not_paused(env: &Env) -> Result<(), SLAError> {
-        let paused: bool = env.storage().instance().get(&PAUSED_KEY).unwrap_or(false);
+        let paused: bool = get_bool(env, &PAUSED_KEY, false);
         if paused {
             return Err(SLAError::ContractPaused);
         }
@@ -4282,7 +4331,7 @@ impl SLACalculatorContract {
     /// None (read-only, no events).
     pub fn get_config_count(env: Env) -> Result<u32, SLAError> {
         Self::check_version(&env)?;
-        Ok(env.storage().instance().get(&CONFIG_COUNT_KEY).unwrap_or(0))
+        Ok(get_u32(&env, &CONFIG_COUNT_KEY, 0))
     }
 
     /// Returns the current storage schema version so off-chain consumers can
@@ -4307,7 +4356,7 @@ impl SLACalculatorContract {
     ///
     /// None (read-only, no events).
     pub fn get_storage_version(env: Env) -> Result<u32, SLAError> {
-        Ok(env.storage().instance().get(&STORAGE_VERSION_KEY).unwrap_or(0))
+        Ok(get_u32(&env, &STORAGE_VERSION_KEY, 0))
     }
 
     // -------------------------------------------------------------------
@@ -4463,7 +4512,7 @@ impl SLACalculatorContract {
             .instance()
             .get(&STORAGE_VERSION_KEY)
             .ok_or(SLAError::NotInitialized)?;
-        let is_paused: bool = env.storage().instance().get(&PAUSED_KEY).unwrap_or(false);
+        let is_paused: bool = get_bool(&env, &PAUSED_KEY, false);
         Ok(VersionInfo {
             storage_version: stored_version,
             result_schema_version: RESULT_SCHEMA_VERSION,
@@ -4504,7 +4553,7 @@ impl SLACalculatorContract {
             .instance()
             .get(&STORAGE_VERSION_KEY)
             .ok_or(SLAError::NotInitialized)?;
-        let is_paused: bool = env.storage().instance().get(&PAUSED_KEY).unwrap_or(false);
+        let is_paused: bool = get_bool(&env, &PAUSED_KEY, false);
         Ok(crate::version_negotiation::build_negotiation_info(
             stored_version,
             STORAGE_VERSION,
@@ -4678,7 +4727,7 @@ impl SLACalculatorContract {
         let config_version_hash: u64 = Self::compute_config_version_hash(&env)?;
 
         // Pause and freeze state default to false if keys are absent.
-        let is_paused: bool = env.storage().instance().get(&PAUSED_KEY).unwrap_or(false);
+        let is_paused: bool = get_bool(&env, &PAUSED_KEY, false);
         let is_config_frozen: bool = config_freeze::is_config_frozen(&env);
 
         // Capture the current ledger timestamp.
@@ -4694,5 +4743,35 @@ impl SLACalculatorContract {
             is_config_frozen,
             captured_at,
         })
+    }
+}
+
+#[cfg(test)]
+mod typed_storage_tests {
+    use super::*;
+
+    #[test]
+    fn test_typed_helpers_round_trip_and_default() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, SLACalculatorContract);
+        env.as_contract(&contract_id, || {
+            let bool_key = symbol_short!("TBOOL");
+            let u32_key = symbol_short!("TU32");
+            let u128_key = symbol_short!("TU128");
+
+            // Absent keys fall back to the caller-supplied typed default.
+            assert!(get_bool(&env, &bool_key, true));
+            assert_eq!(get_u32(&env, &u32_key, 7), 7);
+            assert_eq!(get_u128(&env, &u128_key, 11), 11);
+
+            // Writes and reads agree for every supported type.
+            set_bool(&env, &bool_key, false);
+            set_u32(&env, &u32_key, 42);
+            set_u128(&env, &u128_key, 99);
+
+            assert!(!get_bool(&env, &bool_key, true));
+            assert_eq!(get_u32(&env, &u32_key, 7), 42);
+            assert_eq!(get_u128(&env, &u128_key, 11), 99);
+        });
     }
 }

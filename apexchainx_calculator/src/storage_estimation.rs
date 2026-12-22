@@ -3,7 +3,17 @@
 //! Provides functions to calculate the byte size footprint of stored history entries
 //! and estimate per-ledger storage rent costs for administrators.
 //!
-//! # Byte constant methodology
+//! # Estimation model
+//!
+//! Two public entry points are exposed on the contract ABI:
+//!
+//! - [`get_storage_footprint_estimate`] — returns the estimated total storage
+//!   footprint in bytes (instance keys + sharded history + custom severities).
+//! - [`get_rent_estimate`] — applies Stellar's rent formula (CAP-0046-07) to
+//!   that footprint and returns a [`RentEstimate`] with
+//!   `is_approximation = true` and `method = cap0046`.
+//!
+//! ## Byte constant methodology
 //!
 //! The per-entry byte constants in this module are **calibrated** from measured
 //! Soroban `SCVal` serialized sizes in the test suite (see
@@ -18,6 +28,74 @@
 //!   plus the `Symbol` key.
 //! - Fixed-key overhead is modelled per-key (not lumped into a single constant)
 //!   so that additions/removals of storage keys are visible in the footprint.
+//!
+//! The calibration tests assert that the real serialized sizes fall within
+//! **±50%** of the constants, flagging regressions if Soroban encoding overhead
+//! changes. `test_byte_constants_are_reasonable` additionally bounds the
+//! per-entry constants to `[60, 300]` bytes.
+//!
+//! ## Rent model
+//!
+//! [`get_rent_estimate`] uses the CAP-0046-07 formula:
+//!
+//! ```text
+//! rent(S, L) = ceil( S * fee_per_rent_1kb * L / (1024 * persistent_rent_rate_denominator) )
+//! ```
+//!
+//! with mainnet reference parameters `RENT_WRITE_FEE_PER_1KB = 1000` stroops/1KB
+//! and `PERSISTENT_RENT_RATE_DENOMINATOR = 20000` ledgers, amortized to a single
+//! ledger (`L = 1`). The returned [`RentEstimate`] always carries
+//! `is_approximation = true` and `method = cap0046` so backends can detect and
+//! discount the value across the ABI boundary.
+//!
+//! # Limits and caveats
+//!
+//! - **Live network parameters are not observable.** The rent write fee per 1KB
+//!   and `persistent_rent_rate_denominator` are validator-voted ledger settings
+//!   (see `fees.rs` in `soroban-env-host`) and are not exposed to the Soroban
+//!   host. The constants here are documented mainnet reference values only.
+//! - **Footprint is an approximation.** Actual serialized sizes depend on
+//!   Soroban host encoding and may vary by roughly ±50% from the constants.
+//! - **Do not use for absolute budgeting.** Use the estimate for relative
+//!   comparisons, regression detection, and rough projections only; it must not
+//!   be used as an authoritative rent figure.
+//! - **Scan cost.** `get_storage_footprint_estimate` reads the retained history
+//!   entries once to count distinct outages (O(retained)). It is a read-only
+//!   admin diagnostic and is not intended for hot paths.
+//!
+//! # Calibration against real ledger usage
+//!
+//! To recalibrate the constants against observed on-chain usage:
+//!
+//! 1. Query the contract's estimate for a known state, e.g.:
+//!
+//!    ```bash
+//!    soroban contract invoke \
+//!      --id "$CONTRACT_ID" --network testnet \
+//!      -- get_storage_footprint_estimate
+//!    soroban contract invoke \
+//!      --id "$CONTRACT_ID" --network testnet \
+//!      -- get_rent_estimate
+//!    ```
+//!
+//! 2. Compare `footprint_bytes` against the ledger entry size reported for the
+//!    contract's storage (e.g. via `stellar contract storage` / Horizon or RPC
+//!    ledger-entry queries), and compare `estimated_rent_per_ledger` against the
+//!    rent actually charged over a known number of ledgers.
+//! 3. Adjust the relevant `BYTES_*` constant(s) in this module to match the
+//!    observed size, keeping the per-key model intact.
+//! 4. Run the calibration tests to confirm the measured sizes remain within the
+//!    ±50% tolerance:
+//!
+//!    ```bash
+//!    cargo test -p apexchainx_calculator storage_estimation
+//!    ```
+//!
+//! # Related documentation
+//!
+//! - `docs/STORAGE_FOOTPRINT_POLICY.md` — storage footprint policy and key model.
+//! - `docs/sc-w5-storage-and-cost-baselines.md` — storage and cost baselines.
+//! - `fees.rs` in `soroban-env-host` — reference rent fee formula (CAP-0046-07).
 //!
 //! The estimate is consumed by `get_rent_estimate`; changes to these constants
 //! affect on-chain rent projections.
@@ -125,7 +203,14 @@ pub(crate) const BYTES_CFGREG_KEY: u64 = 200;
 /// **Precision:** This is an approximation. Actual serialized sizes depend on
 /// Soroban host encoding and may vary ±50% from these constants. The estimate
 /// is suitable for rent projections but should not be used for exact storage
-/// accounting.
+/// accounting or absolute budgeting.
+///
+/// **Cost:** Reads the retained history entries once to count distinct outages
+/// (O(retained)); intended as a read-only admin diagnostic.
+///
+/// See the module docs for the calibration procedure and cross-links to
+/// `docs/STORAGE_FOOTPRINT_POLICY.md` and
+/// `docs/sc-w5-storage-and-cost-baselines.md`.
 pub fn get_storage_footprint_estimate(env: &Env) -> Result<u64, SLAError> {
     crate::SLACalculatorContract::check_version(env)?;
     let inst = env.storage().instance();
@@ -248,6 +333,12 @@ pub(crate) const PERSISTENT_RENT_RATE_DENOMINATOR: i128 = 20000;
 /// parameters; the returned [`RentEstimate`] carries `is_approximation =
 /// true` across the ABI boundary so backends can detect and discount it.
 /// It must not be used for absolute budgeting.
+///
+/// The returned `method` is `cap0046`, identifying the CAP-0046-07 formula
+/// documented in the module docs and in `fees.rs` of `soroban-env-host`.
+/// See `docs/STORAGE_FOOTPRINT_POLICY.md` and
+/// `docs/sc-w5-storage-and-cost-baselines.md` for the storage model and
+/// baselines this estimate is calibrated against.
 pub fn get_rent_estimate(env: &Env) -> Result<RentEstimate, SLAError> {
     crate::SLACalculatorContract::check_version(env)?;
     let footprint = get_storage_footprint_estimate(env)?;
