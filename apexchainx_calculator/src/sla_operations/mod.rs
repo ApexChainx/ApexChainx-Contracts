@@ -38,5 +38,10 @@
 
 pub mod fixtures;
 
+/// Shared validation helpers (#1175). Declaring the namespace here makes the
+/// validation modules and their tests part of the compiled crate instead of
+/// leaving them as files that rot silently.
+pub mod validation;
+
 #[cfg(test)]
 pub mod tests;

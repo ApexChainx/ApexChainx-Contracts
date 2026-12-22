@@ -26,13 +26,14 @@ pub struct MttrInputBounds {
 
 impl MttrInputBounds {
     /// Builds a validated MTTR range.
+    ///
+    /// Delegates to the shared [`super::validate_inclusive_range`] check and
+    /// maps its errors onto this module's historical error variants.
     pub const fn new(minimum: u64, maximum: u64) -> Result<Self, MttrInputError> {
-        if minimum > maximum {
-            Err(MttrInputError::InvertedRange)
-        } else if minimum == maximum {
-            Err(MttrInputError::EmptyRange)
-        } else {
-            Ok(Self { minimum, maximum })
+        match super::validate_inclusive_range(minimum, maximum) {
+            Ok(()) => Ok(Self { minimum, maximum }),
+            Err(super::RangeBoundsError::Inverted) => Err(MttrInputError::InvertedRange),
+            Err(super::RangeBoundsError::Empty) => Err(MttrInputError::EmptyRange),
         }
     }
 }
@@ -62,10 +63,7 @@ pub const fn validate_mttr_range(
 
 /// Validates an MTTR duration against already-validated bounds.
 #[must_use]
-pub const fn validate_mttr_bounds(
-    duration_secs: u64,
-    bounds: MttrInputBounds,
-) -> Result<(), MttrInputError> {
+pub const fn validate_mttr_bounds(duration_secs: u64, bounds: MttrInputBounds) -> Result<(), MttrInputError> {
     if duration_secs < bounds.minimum {
         Err(MttrInputError::BelowMinimum)
     } else if duration_secs > bounds.maximum {
@@ -77,11 +75,7 @@ pub const fn validate_mttr_bounds(
 
 /// Returns whether an MTTR duration is positive and within inclusive bounds.
 #[must_use]
-pub const fn is_valid_mttr(
-    duration_secs: u64,
-    minimum_secs: u64,
-    maximum_secs: u64,
-) -> bool {
+pub const fn is_valid_mttr(duration_secs: u64, minimum_secs: u64, maximum_secs: u64) -> bool {
     if duration_secs == 0 {
         return false;
     }
