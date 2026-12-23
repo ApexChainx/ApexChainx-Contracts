@@ -295,3 +295,30 @@ Example entry for an event ABI break:
    - [docs/RELEASE_PREFLIGHT.md](docs/RELEASE_PREFLIGHT.md) — preflight gates that must pass before a release is cut
 5. **On release**, rename `[Unreleased]` to the version tag and date, then open a
    fresh `[Unreleased]` block.
+
+---
+
+## Per-Release Changelog & Migration Checklist
+
+Complete this checklist for **every release** before tagging, alongside [docs/RELEASE_PREFLIGHT.md](docs/RELEASE_PREFLIGHT.md):
+
+### 1. Changelog Completeness & Version Alignment
+- [ ] All behavior changes since the previous tag are categorized under `Added`, `Changed`, `Fixed`, `Removed`, or `Security` with exact contract function/symbol names and `#NNN` / `SC-NNN` issue references.
+- [ ] Every interface-affecting diff (public contract functions, contract types, storage keys, or error variants) carries the `[interface]` tag checked by `tooling/changelogLint.ts`.
+- [ ] Any breaking change is explicitly marked `(breaking)` and documents all four impact dimensions (API signature, event topic/payload, storage schema, and migration notes).
+- [ ] The release heading `## [x.y.z] - YYYY-MM-DD` matches `version` in `apexchainx_calculator/Cargo.toml` (enforced by `.github/workflows/release-validation.yml`).
+- [ ] A fresh `## [Unreleased]` section is kept at the top of `CHANGELOG.md` (checked by `tooling/releaseChecklist.ts`).
+
+### 2. Migration Notes & Schema Compatibility
+- [ ] **Storage migration (`STORAGE_VERSION`)**: If storage keys or value layouts changed, `CHANGELOG.md` documents the `STORAGE_VERSION` bump, `migrate()` arm behavior, and whether historical state is backfilled or left unbackfilled (cross-check [docs/UPGRADE_PLAYBOOK.md](docs/UPGRADE_PLAYBOOK.md) and [docs/STORAGE_KEY_MIGRATION_CHECKLIST.md](docs/STORAGE_KEY_MIGRATION_CHECKLIST.md)).
+- [ ] **Event ABI migration (`EVENT_ABI_GENERATION`)**: If event topics or payload fields changed, `CHANGELOG.md` notes whether changes are additive trailing fields or topic version bumps and links [docs/EVENT_VERSION_MIGRATION.md](docs/EVENT_VERSION_MIGRATION.md).
+- [ ] **Result schema (`RESULT_SCHEMA_VERSION`)**: If `SLAResult` changed, `CHANGELOG.md` records the `RESULT_SCHEMA_VERSION` / `RESULT_SCHEMA_FIELD_COUNT` bump and backend decoding impact per [docs/result-schema-migration-guard.md](docs/result-schema-migration-guard.md).
+- [ ] **Version negotiation**: Any protocol, storage, result-schema, or event version bump is reflected in `get_version_info` / `negotiate_contract_versions` notes ([docs/CONTRACT_API_COMPATIBILITY.md](docs/CONTRACT_API_COMPATIBILITY.md)).
+
+### 3. Verification Before Tagging
+- [ ] Generate and inspect the ship-review summary: `just release-summary` (or `npx --yes tsx tooling/releaseSummary.ts --version <x.y.z>`).
+- [ ] Verify contract and release checks pass locally:
+  - `./scripts/run-all-checks.sh` (fmt, clippy, `cargo test --lib`, release WASM build & size check, `no_std`, orphan modules)
+  - `npm run typecheck` and `npm run test:parity`
+  - `npm run release-replay` (or `just release-replay`) and `npm run release:preflight` (or `just release-preflight`)
+

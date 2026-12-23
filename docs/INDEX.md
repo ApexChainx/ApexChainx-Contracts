@@ -131,6 +131,7 @@ Legend:
 | [Testnet-deployment.md](Testnet-deployment.md) | **Reference** | Testnet deployment notes |
 | [RELEASE_PROVENANCE_POLICY.md](RELEASE_PROVENANCE_POLICY.md) | **Reference** | WASM provenance and snapshot check-in |
 | [RELEASE_SUMMARY_FORMAT.md](RELEASE_SUMMARY_FORMAT.md) | **Reference** | Structured release-note format |
+| [CHANGELOG.md — Release Checklist](../CHANGELOG.md#per-release-changelog--migration-checklist) | **Reference** | Per-release changelog, behavior-change, and migration-notes checklist |
 | [OFFCHAIN_SCRIPTS.md](OFFCHAIN_SCRIPTS.md) | **Reference** | Off-chain validation scripts and what they check |
 | [TS_PARITY_CONTRACT.md](TS_PARITY_CONTRACT.md) | **Reference** | TypeScript ↔ contract parity contract |
 | [SC_MARKER_POLICY.md](SC_MARKER_POLICY.md) | **Reference** | `SC-*` marker policy |
